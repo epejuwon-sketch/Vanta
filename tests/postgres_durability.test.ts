@@ -11,10 +11,12 @@ import { createVantaApp } from '../src/server/app.js';
 import type { AppConfig } from '../src/server/config.js';
 import { loadConfig } from '../src/server/config.js';
 import { PolicyBlockError } from '../src/server/engine/autonomyEngine.js';
+import { Keyring } from '../src/server/crypto/keyring.js';
 
 const PG_TEST_URL = process.env.VANTA_TEST_DATABASE_URL?.trim() || null;
 
 function makePgConfig(url: string, workerId: string, poolMax = 10): AppConfig {
+  const masterKey = crypto.randomBytes(32);
   return {
     port: 0,
     nodeEnv: 'test',
@@ -33,11 +35,21 @@ function makePgConfig(url: string, workerId: string, poolMax = 10): AppConfig {
     taskHeartbeatMs: 600,
     cookieSecure: false,
     allowedOrigins: ['http://localhost:4320'],
-    masterKey: crypto.randomBytes(32),
+    masterKey,
     masterKeyIsEphemeral: true,
+    keyring: Keyring.fromSingleKey(masterKey, 'k1'),
     sessionTtlHours: 24,
     aiKeys: { gemini: null, openai: null, anthropic: null },
     defaultModels: { gemini: 'gemini-2.0-flash', openai: 'gpt-4o-mini', anthropic: 'claude-3-5-sonnet-latest' },
+    caravanApi: { baseUrl: null, token: null },
+    oauthClients: {
+      googleClientId: null,
+      googleClientSecret: null,
+      metaAppId: null,
+      metaAppSecret: null,
+      githubClientId: null,
+      githubClientSecret: null,
+    },
     postgresConfigured: true,
     supabaseConfigured: false,
     trustProxy: false,
@@ -95,14 +107,14 @@ describe('REAL PostgreSQL Integration & Multi-Instance Durability Suite', { skip
       runPostgresMigrations(db1.pool),
       runPostgresMigrations(db2.pool),
     ]);
-    assert.equal(r1.applied.length + r2.applied.length, 2);
+    assert.equal(r1.applied.length + r2.applied.length, 3);
 
     // Verify RLS enabled on ALL public tables
     const rlsCheck = await db1.query<{ tablename: string; rowsecurity: boolean }>(
       `SELECT tablename, rowsecurity FROM pg_tables
        WHERE schemaname = 'public' AND tablename <> 'schema_migrations'`,
     );
-    assert.ok(rlsCheck.length >= 23);
+    assert.ok(rlsCheck.length >= 25);
     for (const row of rlsCheck) {
       assert.equal(row.rowsecurity, true, `Expected RLS enabled on table '${row.tablename}'`);
     }
@@ -367,5 +379,100 @@ describe('REAL PostgreSQL Integration & Multi-Instance Durability Suite', { skip
 
     await dbA.close();
     await dbB.close();
+  });
+
+  it('v0.3 PG parity: rotates keyring with advisory lock, rejects OAuth state replay, and runs health probes cleanly on Postgres', async () => {
+    const db = new PostgresAdapter({ connectionString: PG_TEST_URL!, maxPoolSize: 4 });
+    await resetSchema(db);
+    await runPostgresMigrations(db.pool);
+    await seedDatabase(db);
+
+    const k1 = crypto.randomBytes(32);
+    const k2 = crypto.randomBytes(32);
+    const cfg1 = makePgConfig(PG_TEST_URL!, 'pg-v03-1');
+    cfg1.masterKey = k1;
+    cfg1.keyring = new Keyring({ activeKeyId: 'k1', keys: { k1 } });
+    cfg1.oauthClients = {
+      googleClientId: 'mock-g-id',
+      googleClientSecret: 'mock-g-secret',
+      metaAppId: null,
+      metaAppSecret: null,
+      githubClientId: null,
+      githubClientSecret: null,
+    };
+
+    const app1 = createVantaApp(cfg1, db, { startWorker: false });
+    const owner = await app1.ctx.auth.registerInitialOwner({
+      email: 'v03pg@caravan.test',
+      password: 'PgStrongPassword123!',
+      displayName: 'PG v03 Owner',
+      isAdultAuthorizer: true,
+    });
+
+    await app1.ctx.vault.storeCredentials('github', { token: 'pg-gh-secret-1' }, ['read:user'], owner.user.id);
+
+    // Health probe runner SQL (including CASE WHEN & health_probe_history) on real Postgres
+    const probeOk = await app1.ctx.healthProbes.runDueProbes(async () => ({
+      ok: true,
+      httpStatus: 200,
+      latencyMs: 31,
+    }));
+    assert.equal(probeOk.lockAcquired, true);
+    assert.equal(probeOk.outcomes[0]?.status, 'healthy');
+
+    // Verify health_probe_history row persisted on PG
+    const hist = await db.query<{ status: string }>('SELECT status FROM health_probe_history WHERE integration_id = ?', [
+      'github',
+    ]);
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0]?.status, 'healthy');
+
+    // Key rotation k1 -> k2 on real Postgres
+    const cfg2 = { ...cfg1, keyring: new Keyring({ activeKeyId: 'k2', keys: { k1, k2 } }) };
+    const app2 = createVantaApp(cfg2, db, { startWorker: false });
+    const rot = await app2.ctx.vault.rotateEncryptionKeys(owner.user.id);
+    assert.equal(rot.lockAcquired, true);
+    assert.equal(rot.rotated, 1);
+    assert.equal(rot.failed, 0);
+    assert.equal((await app2.ctx.vault.canRetireKey('k1')).canRetire, true);
+
+    const ghDec = await app2.ctx.vault.decryptForSystemLifecycle('github');
+    assert.equal(ghDec?.credentials.token, 'pg-gh-secret-1');
+    assert.equal(ghDec?.keyVersion, 'k2');
+
+    // OAuth state atomic single-use + replay rejection on real Postgres
+    const begun = await app2.ctx.oauth.beginAuthorization({
+      integrationId: 'gmail',
+      userId: owner.user.id,
+      redirectUri: 'https://vanta.example.test/cb',
+    });
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ access_token: 'pg-acc', refresh_token: 'pg-ref', expires_in: 3600 }), {
+          status: 200,
+        });
+      const connected = await app2.ctx.oauth.handleCallback({
+        integrationId: 'gmail',
+        code: 'code-1',
+        state: begun.state,
+        userId: owner.user.id,
+      });
+      assert.equal(connected.authenticated, true);
+      await assert.rejects(
+        () =>
+          app2.ctx.oauth.handleCallback({
+            integrationId: 'gmail',
+            code: 'code-1',
+            state: begun.state,
+            userId: owner.user.id,
+          }),
+        /replay rejected/,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    await db.close();
   });
 });

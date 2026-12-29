@@ -1,25 +1,102 @@
 import type { AIProviderAdapter, AIRequest, AIResponse } from '../providerTypes.js';
 
+export class ProviderRequestError extends Error {
+  constructor(
+    message: string,
+    public readonly statusCode: number | null,
+    public readonly category: 'auth' | 'rate_limit' | 'outage' | 'timeout' | 'invalid_response' | 'config',
+    public readonly retryAfterSeconds: number | null = null,
+  ) {
+    super(message);
+    this.name = 'ProviderRequestError';
+  }
+}
+
+const GEMINI_MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]{1,64}$/i;
+
+/**
+ * Published approximate USD per 1M token estimates (read-only informational estimates).
+ * Unknown models explicitly report `null` instead of fabricating pricing.
+ */
+const GEMINI_PRICING_PER_1M_USD: Record<string, { input: number; output: number }> = {
+  'gemini-2.0-flash': { input: 0.1, output: 0.4 },
+  'gemini-2.5-flash': { input: 0.15, output: 0.6 },
+  'gemini-2.5-pro': { input: 1.25, output: 10.0 },
+};
+
+function parseRetryAfter(header: string | null): number | null {
+  if (!header) return null;
+  const seconds = Number.parseInt(header.trim(), 10);
+  if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 3600) return seconds;
+  return null;
+}
+
 export class GeminiProvider implements AIProviderAdapter {
   public readonly id = 'gemini' as const;
   public readonly label = 'Google Gemini';
-  public readonly availableModels = ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'];
+  public readonly availableModels = ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-2.5-pro'];
 
   constructor(
     private readonly apiKey: string | null,
     public readonly defaultModel: string,
-  ) {}
+  ) {
+    if (defaultModel && !GEMINI_MODEL_PATTERN.test(defaultModel)) {
+      throw new ProviderRequestError(`Invalid Gemini model name '${defaultModel}'.`, null, 'config');
+    }
+  }
 
   public isConfigured(): boolean {
     return Boolean(this.apiKey);
   }
 
+  public async healthCheck(timeoutMs = 5000): Promise<{
+    healthy: boolean;
+    latencyMs: number;
+    statusCode: number | null;
+    error: string | null;
+  }> {
+    if (!this.apiKey) {
+      return { healthy: false, latencyMs: 0, statusCode: null, error: 'GEMINI_API_KEY is not configured.' };
+    }
+    const start = Date.now();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.defaultModel)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { 'x-goog-api-key': this.apiKey },
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - start;
+      if (!res.ok) {
+        const msg =
+          res.status === 401 || res.status === 403
+            ? 'Authentication failed (check GEMINI_API_KEY).'
+            : res.status === 429
+              ? 'Rate limit exceeded.'
+              : `Upstream returned HTTP ${res.status}.`;
+        return { healthy: false, latencyMs, statusCode: res.status, error: msg };
+      }
+      return { healthy: true, latencyMs, statusCode: res.status, error: null };
+    } catch (err) {
+      const msg = (err as Error).name === 'AbortError' ? 'Health check timed out.' : 'Network error reaching Gemini API.';
+      return { healthy: false, latencyMs: Date.now() - start, statusCode: null, error: msg };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   public async generate(request: AIRequest): Promise<AIResponse> {
     if (!this.apiKey) {
-      throw new Error('Google Gemini is not configured (missing GEMINI_API_KEY).');
+      throw new ProviderRequestError('Google Gemini is not configured (missing GEMINI_API_KEY).', null, 'config');
     }
     const start = Date.now();
     const model = request.model || this.defaultModel;
+    if (!GEMINI_MODEL_PATTERN.test(model)) {
+      throw new ProviderRequestError(`Invalid Gemini model name '${model}'.`, null, 'config');
+    }
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
     const controller = new AbortController();
@@ -46,15 +123,23 @@ export class GeminiProvider implements AIProviderAdapter {
       });
 
       if (!res.ok) {
-        const cls =
-          res.status === 401 || res.status === 403
-            ? 'authentication error'
-            : res.status === 429
-              ? 'rate limit exceeded'
-              : res.status >= 500
-                ? 'upstream outage'
-                : 'request error';
-        throw new Error(`Gemini API ${cls} (HTTP ${res.status})`);
+        const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
+        if (res.status === 401 || res.status === 403) {
+          throw new ProviderRequestError(`Gemini API authentication error (HTTP ${res.status})`, res.status, 'auth');
+        }
+        if (res.status === 429) {
+          throw new ProviderRequestError(
+            `Gemini API rate limit exceeded (HTTP 429)${retryAfter !== null ? ` — retry after ${retryAfter}s` : ''}`,
+            429,
+            'rate_limit',
+            retryAfter,
+          );
+        }
+        throw new ProviderRequestError(
+          `Gemini API ${res.status >= 500 ? 'upstream outage' : 'request error'} (HTTP ${res.status})`,
+          res.status,
+          res.status >= 500 ? 'outage' : 'invalid_response',
+        );
       }
 
       const data = (await res.json()) as {
@@ -62,12 +147,17 @@ export class GeminiProvider implements AIProviderAdapter {
         usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
       };
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-      if (!rawText) throw new Error('Gemini returned empty completion content.');
-      if (rawText.length > 65_536) throw new Error('Gemini response exceeded maximum safe size (64 KiB).');
+      if (!rawText) {
+        throw new ProviderRequestError('Gemini returned empty completion content.', res.status, 'invalid_response');
+      }
+      if (rawText.length > 65_536) {
+        throw new ProviderRequestError('Gemini response exceeded maximum safe size (64 KiB).', res.status, 'invalid_response');
+      }
 
-      const inputTokens = data.usageMetadata?.promptTokenCount ?? 0;
-      const outputTokens = data.usageMetadata?.candidatesTokenCount ?? 0;
-      const estimatedCostUsd = (inputTokens * 0.0001 + outputTokens * 0.0004) / 1000;
+      const inputTokens = Math.max(0, Number(data.usageMetadata?.promptTokenCount ?? 0));
+      const outputTokens = Math.max(0, Number(data.usageMetadata?.candidatesTokenCount ?? 0));
+      const rates = GEMINI_PRICING_PER_1M_USD[model];
+      const estimatedCostUsd = rates ? (inputTokens * rates.input + outputTokens * rates.output) / 1_000_000 : 0;
 
       return {
         provider: this.id,
@@ -78,6 +168,12 @@ export class GeminiProvider implements AIProviderAdapter {
         estimatedCostUsd,
         latencyMs: Date.now() - start,
       };
+    } catch (err) {
+      if (err instanceof ProviderRequestError) throw err;
+      if ((err as Error).name === 'AbortError') {
+        throw new ProviderRequestError(`Gemini API request timed out after ${request.timeoutMs}ms.`, null, 'timeout');
+      }
+      throw new ProviderRequestError('Gemini API network request failed.', null, 'outage');
     } finally {
       clearTimeout(timer);
     }

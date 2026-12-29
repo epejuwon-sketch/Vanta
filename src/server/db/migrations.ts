@@ -435,6 +435,41 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_tasks_expired_lease ON tasks(status, lease_expires_at);
     `,
   },
+  {
+    id: '0004_v03_keyring_oauth_probes',
+    sql: `
+      ALTER TABLE integrations ADD COLUMN key_version TEXT;
+      ALTER TABLE integrations ADD COLUMN token_expires_at TEXT;
+      ALTER TABLE integrations ADD COLUMN last_probe_at TEXT;
+      ALTER TABLE integrations ADD COLUMN next_probe_at TEXT;
+      ALTER TABLE integrations ADD COLUMN probe_backoff_failures INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE integrations ADD COLUMN last_probe_latency_ms INTEGER;
+
+      CREATE TABLE IF NOT EXISTS oauth_states (
+        state_hash TEXT PRIMARY KEY,
+        integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        code_verifier TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        requested_scopes TEXT NOT NULL DEFAULT '[]',
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_oauth_states_integration ON oauth_states(integration_id);
+
+      CREATE TABLE IF NOT EXISTS health_probe_history (
+        id TEXT PRIMARY KEY,
+        integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK (status IN ('healthy', 'degraded', 'unavailable', 'expired', 'rate_limited', 'skipped')),
+        http_status INTEGER,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        error_summary TEXT,
+        checked_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_health_probe_integration_time ON health_probe_history(integration_id, checked_at DESC);
+    `,
+  },
 ];
 
 export function runMigrations(db: DatabaseSync): void {

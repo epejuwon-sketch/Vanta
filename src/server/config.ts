@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { DatabaseDialect } from './db/types.js';
 
+import { Keyring } from './crypto/keyring.js';
+
 export interface AppConfig {
   port: number;
   nodeEnv: string;
@@ -22,6 +24,7 @@ export interface AppConfig {
   cookieSecure: boolean;
   allowedOrigins: string[];
   masterKey: Buffer;
+  keyring: Keyring;
   masterKeyIsEphemeral: boolean;
   sessionTtlHours: number;
   aiKeys: {
@@ -33,6 +36,18 @@ export interface AppConfig {
     gemini: string;
     openai: string;
     anthropic: string;
+  };
+  caravanApi: {
+    baseUrl: string | null;
+    token: string | null;
+  };
+  oauthClients: {
+    googleClientId: string | null;
+    googleClientSecret: string | null;
+    metaAppId: string | null;
+    metaAppSecret: string | null;
+    githubClientId: string | null;
+    githubClientSecret: string | null;
   };
   postgresConfigured: boolean;
   supabaseConfigured: boolean;
@@ -48,18 +63,26 @@ function parseIntInRange(raw: string | undefined, fallback: number, min: number,
   return val;
 }
 
-function loadMasterKey(isProd: boolean): { key: Buffer; ephemeral: boolean } {
-  const raw = process.env.VANTA_MASTER_KEY?.trim();
-  if (raw) {
-    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
-      return { key: Buffer.from(raw, 'hex'), ephemeral: false };
-    }
-    const derived = crypto.createHash('sha256').update(raw, 'utf8').digest();
-    return { key: derived, ephemeral: false };
+function loadKeyring(isProd: boolean): { keyring: Keyring; masterKey: Buffer; ephemeral: boolean } {
+  const keyringJson = process.env.VANTA_KEYRING_JSON?.trim();
+  const activeKeyId = process.env.VANTA_ACTIVE_KEY_ID?.trim();
+  const legacyMasterKey = process.env.VANTA_MASTER_KEY?.trim();
+
+  if (keyringJson || legacyMasterKey) {
+    const { keyring, isEphemeral } = Keyring.fromEnv({ keyringJson, activeKeyId, legacyMasterKey });
+    const dummy = keyring.encrypt('__check__');
+    keyring.decrypt(dummy.ciphertext);
+    const derivedMaster = legacyMasterKey
+      ? /^[0-9a-fA-F]{64}$/.test(legacyMasterKey)
+        ? Buffer.from(legacyMasterKey, 'hex')
+        : crypto.createHash('sha256').update(legacyMasterKey, 'utf8').digest()
+      : crypto.randomBytes(32);
+    return { keyring, masterKey: derivedMaster, ephemeral: isEphemeral };
   }
+
   if (isProd && process.env.VANTA_ALLOW_EPHEMERAL_KEY !== 'true') {
     throw new Error(
-      'FATAL: VANTA_MASTER_KEY must be set in production (32-byte hex string). Set VANTA_ALLOW_EPHEMERAL_KEY=true only for isolated local staging.',
+      'FATAL: VANTA_KEYRING_JSON or VANTA_MASTER_KEY must be set in production. Set VANTA_ALLOW_EPHEMERAL_KEY=true only for isolated local staging.',
     );
   }
   const ephemeralPath = path.resolve(process.cwd(), 'data', '.dev-master.key');
@@ -69,17 +92,19 @@ function loadMasterKey(isProd: boolean): { key: Buffer; ephemeral: boolean } {
       if (fs.existsSync(ephemeralPath)) {
         const stored = fs.readFileSync(ephemeralPath, 'utf8').trim();
         if (/^[0-9a-fA-F]{64}$/.test(stored)) {
-          return { key: Buffer.from(stored, 'hex'), ephemeral: true };
+          const buf = Buffer.from(stored, 'hex');
+          return { keyring: Keyring.fromSingleKey(buf, 'k1'), masterKey: buf, ephemeral: true };
         }
       }
       const generated = crypto.randomBytes(32);
       fs.writeFileSync(ephemeralPath, generated.toString('hex'), { mode: 0o600 });
-      return { key: generated, ephemeral: true };
+      return { keyring: Keyring.fromSingleKey(generated, 'k1'), masterKey: generated, ephemeral: true };
     }
   } catch {
     // Fall through to in-memory key
   }
-  return { key: crypto.randomBytes(32), ephemeral: true };
+  const generated = crypto.randomBytes(32);
+  return { keyring: Keyring.fromSingleKey(generated, 'k1'), masterKey: generated, ephemeral: true };
 }
 
 export function loadConfig(): AppConfig {
@@ -113,7 +138,7 @@ export function loadConfig(): AppConfig {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const { key, ephemeral } = loadMasterKey(isProd);
+  const { keyring, masterKey, ephemeral } = loadKeyring(isProd);
   const cookieSecure =
     process.env.VANTA_COOKIE_SECURE === 'true' || (isProd && process.env.VANTA_COOKIE_SECURE !== 'false');
 
@@ -156,7 +181,8 @@ export function loadConfig(): AppConfig {
     taskHeartbeatMs,
     cookieSecure,
     allowedOrigins,
-    masterKey: key,
+    masterKey,
+    keyring,
     masterKeyIsEphemeral: ephemeral,
     sessionTtlHours: 24 * 7,
     aiKeys: {
@@ -168,6 +194,18 @@ export function loadConfig(): AppConfig {
       gemini: process.env.GEMINI_MODEL?.trim() || 'gemini-2.0-flash',
       openai: process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini',
       anthropic: process.env.ANTHROPIC_MODEL?.trim() || 'claude-3-5-sonnet-latest',
+    },
+    caravanApi: {
+      baseUrl: process.env.CARAVAN_API_BASE_URL?.trim() || null,
+      token: process.env.CARAVAN_API_TOKEN?.trim() || null,
+    },
+    oauthClients: {
+      googleClientId: process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() || null,
+      googleClientSecret: process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() || null,
+      metaAppId: process.env.META_APP_ID?.trim() || null,
+      metaAppSecret: process.env.META_APP_SECRET?.trim() || null,
+      githubClientId: process.env.GITHUB_OAUTH_CLIENT_ID?.trim() || null,
+      githubClientSecret: process.env.GITHUB_OAUTH_CLIENT_SECRET?.trim() || null,
     },
     postgresConfigured: Boolean(databaseUrl),
     supabaseConfigured: Boolean(process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()),

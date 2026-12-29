@@ -21,6 +21,9 @@ import { PolicyEngine } from './policy/policyEngine.js';
 import { AIRouter } from './ai/router.js';
 import type { AIProviderAdapter } from './ai/providerTypes.js';
 import { IntegrationsVault } from './integrations/vault.js';
+import { OAuthLifecycleService } from './integrations/oauthService.js';
+import { IntegrationHealthProbeRunner } from './integrations/healthProbe.js';
+import { CaravanReadOnlyConnector } from './integrations/caravanConnector.js';
 import { AgentRunner } from './agents/runner.js';
 import { AutonomyEngine, KillSwitchError, PolicyBlockError } from './engine/autonomyEngine.js';
 import { MemoryService } from './memory/memoryService.js';
@@ -53,6 +56,9 @@ export interface VantaContext {
   policy: PolicyEngine;
   aiRouter: AIRouter;
   vault: IntegrationsVault;
+  oauth: OAuthLifecycleService;
+  healthProbes: IntegrationHealthProbeRunner;
+  caravanConnector: CaravanReadOnlyConnector;
   agentRunner: AgentRunner;
   engine: AutonomyEngine;
   memory: MemoryService;
@@ -67,7 +73,14 @@ export function createVantaApp(
   const auth = new AuthService(db, config.sessionTtlHours);
   const policy = new PolicyEngine(db);
   const aiRouter = new AIRouter(db, config, options?.customProviders);
-  const vault = new IntegrationsVault(db, config.masterKey);
+  const vault = new IntegrationsVault(db, config.keyring);
+  const oauth = new OAuthLifecycleService(db, vault, config.oauthClients);
+  const healthProbes = new IntegrationHealthProbeRunner(db, vault);
+  const caravanConnector = new CaravanReadOnlyConnector({
+    baseUrl: config.caravanApi.baseUrl,
+    token: config.caravanApi.token,
+    requireHttps: config.isProd,
+  });
   const agentRunner = new AgentRunner(db, vault);
   const engine = new AutonomyEngine(db, policy, aiRouter, agentRunner, {
     workerId: config.workerId,
@@ -81,7 +94,21 @@ export function createVantaApp(
     engine.startWorker(2500);
   }
 
-  const ctx: VantaContext = { config, db, auth, policy, aiRouter, vault, agentRunner, engine, memory, finance };
+  const ctx: VantaContext = {
+    config,
+    db,
+    auth,
+    policy,
+    aiRouter,
+    vault,
+    oauth,
+    healthProbes,
+    caravanConnector,
+    agentRunner,
+    engine,
+    memory,
+    finance,
+  };
   const app = new Hono<AppEnv>();
 
   app.use('*', securityHeadersMiddleware());
@@ -627,6 +654,99 @@ export function createVantaApp(
 
   api.get('/integrations/github/local-inspect', async (c) => {
     return c.json({ inspection: await vault.inspectLocalRepositoryReadonly() });
+  });
+
+  // Keyring metadata & safe key rotation (NEVER exposes raw key material)
+  api.get('/integrations/keyring', requireRole(['owner', 'adult_authorizer']), (c) => {
+    return c.json({
+      keyring: vault.getKeyringSummary(),
+      ephemeral: config.masterKeyIsEphemeral,
+    });
+  });
+
+  api.post('/integrations/keyring/rotate', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'Key rotation cannot run while global emergency kill switch is active.' }, 409);
+    }
+    const report = await vault.rotateEncryptionKeys(c.get('user').id);
+    return c.json({ report }, report.failed === 0 ? 200 : 409);
+  });
+
+  api.get('/integrations/keyring/can-retire/:keyId', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    return c.json(await vault.canRetireKey(c.req.param('keyId')));
+  });
+
+  // Integration health probes (read-only)
+  api.get('/integrations/probes/history', async (c) => {
+    const history = await db.query('SELECT * FROM health_probe_history ORDER BY checked_at DESC LIMIT 100');
+    return c.json({ history });
+  });
+
+  api.post('/integrations/probes/run', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'Scheduled probes are paused while global emergency kill switch is active.' }, 409);
+    }
+    const res = await healthProbes.runDueProbes();
+    return c.json(res);
+  });
+
+  // OAuth 2.0 lifecycle (read-only scopes only in v0.3)
+  api.post('/integrations/:id/oauth/begin', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      const body = (await c.req.json()) as { redirectUri?: string };
+      if (!body.redirectUri) return c.json({ error: 'redirectUri is required.' }, 400);
+      const res = await oauth.beginAuthorization({
+        integrationId: c.req.param('id'),
+        userId: c.get('user').id,
+        redirectUri: body.redirectUri,
+      });
+      return c.json(res);
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
+  api.post('/integrations/:id/oauth/callback', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      const body = (await c.req.json()) as { code?: string; state?: string };
+      if (!body.code || !body.state) return c.json({ error: 'code and state are required.' }, 400);
+      const res = await oauth.handleCallback({
+        integrationId: c.req.param('id'),
+        code: body.code,
+        state: body.state,
+        userId: c.get('user').id,
+      });
+      return c.json(res);
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
+  api.post('/integrations/:id/oauth/refresh', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      return c.json(await oauth.refreshToken(c.req.param('id'), c.get('user').id));
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
+  api.post('/integrations/:id/revoke', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      return c.json(await oauth.revokeAndDisconnect(c.req.param('id'), c.get('user').id));
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
+  api.get('/caravan/connector-status', (c) => {
+    return c.json({
+      configured: caravanConnector.isConfigured(),
+      mode: 'read_only',
+      capabilityStatus: caravanConnector.isConfigured() ? 'partially_operational' : 'awaiting_configuration',
+      note: caravanConnector.isConfigured()
+        ? 'Read-only CARAVAN connector configured. No write endpoints exist in v0.3.'
+        : 'CARAVAN_API_BASE_URL and CARAVAN_API_TOKEN are not configured. No live data fabricated.',
+    });
   });
 
   api.get('/finance', async (c) => {

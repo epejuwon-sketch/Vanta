@@ -2,9 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseAdapter } from '../db/types.js';
 import { nowIso, parseJsonField } from '../db/types.js';
-import { decryptSecret, encryptSecret } from '../crypto.js';
+import { Keyring } from '../crypto/keyring.js';
 import { recordAuditEvent } from '../audit.js';
 import type { CapabilityStatus, IntegrationRecord } from '../../shared/types.js';
+
+export interface RotationReport {
+  lockAcquired: boolean;
+  activeKeyId: string;
+  scanned: number;
+  rotated: number;
+  alreadyCurrent: number;
+  failed: number;
+  errors: Array<{ integrationId: string; error: string }>;
+}
 
 interface IntegrationRow {
   id: string;
@@ -20,16 +30,26 @@ interface IntegrationRow {
   granted_permissions_json: unknown;
   requires_oauth: unknown;
   encrypted_credentials: string | null;
+  key_version: string | null;
+  token_expires_at: unknown;
   last_success_at: unknown;
   last_error: string | null;
   updated_at: unknown;
 }
 
 export class IntegrationsVault {
+  private readonly keyring: Keyring;
+
   constructor(
     private readonly db: DatabaseAdapter,
-    private readonly masterKey: Buffer,
-  ) {}
+    keyOrKeyring: Buffer | Keyring,
+  ) {
+    this.keyring = Buffer.isBuffer(keyOrKeyring) ? Keyring.fromSingleKey(keyOrKeyring, 'k1') : keyOrKeyring;
+  }
+
+  public getKeyringSummary(): { activeKeyId: string; keyIds: string[] } {
+    return this.keyring.toJSON();
+  }
 
   private mapIntegration(r: IntegrationRow): IntegrationRecord {
     return {
@@ -67,6 +87,10 @@ export class IntegrationsVault {
     credentials: Record<string, string>,
     permissions: string[],
     actorId: string,
+    options?: {
+      tokenExpiresAt?: string | null;
+      verifiedAuthenticated?: boolean;
+    },
   ): Promise<IntegrationRecord> {
     const existing = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
     if (!existing) throw new Error('Integration not found.');
@@ -74,20 +98,39 @@ export class IntegrationsVault {
       throw new Error('At least one credential field is required.');
     }
 
-    const encrypted = encryptSecret(JSON.stringify(credentials), this.masterKey);
+    // Read-only enforcement during v0.3: deny any write-level permission claims
+    const safePerms = permissions.filter((p) => !/write|send|publish|delete|admin|spend|transfer/i.test(p));
+
+    const { ciphertext, keyId } = this.keyring.encrypt(JSON.stringify(credentials));
     const ts = nowIso();
+    const isAuth = Boolean(options?.verifiedAuthenticated);
+
     await this.db.execute(
       `UPDATE integrations
        SET encrypted_credentials = ?,
+           key_version = ?,
+           token_expires_at = ?,
            granted_permissions_json = ?,
-           connection_status = 'disconnected',
-           auth_status = 'unauthenticated',
-           capability_status = 'awaiting_configuration',
-           health_status = 'unknown',
-           last_error = 'Credentials encrypted and stored. Live external verification has not yet run.',
+           connection_status = ?,
+           auth_status = ?,
+           capability_status = ?,
+           health_status = ?,
+           last_error = ?,
            updated_at = ?
        WHERE id = ?`,
-      [encrypted, JSON.stringify(permissions), ts, id],
+      [
+        ciphertext,
+        keyId,
+        options?.tokenExpiresAt ?? null,
+        JSON.stringify(safePerms),
+        isAuth ? 'connected' : 'disconnected',
+        isAuth ? 'authenticated' : 'unauthenticated',
+        'awaiting_configuration',
+        'unknown',
+        isAuth ? null : 'Credentials encrypted and stored. Live external verification has not yet run.',
+        ts,
+        id,
+      ],
     );
 
     await recordAuditEvent(this.db, {
@@ -97,7 +140,7 @@ export class IntegrationsVault {
       resourceType: 'integration',
       resourceId: id,
       outcome: 'success',
-      metadata: { fieldsStored: Object.keys(credentials), permissions },
+      metadata: { fieldsStored: Object.keys(credentials), permissions: safePerms, keyVersion: keyId },
     });
 
     return (await this.get(id))!;
@@ -110,11 +153,15 @@ export class IntegrationsVault {
     await this.db.execute(
       `UPDATE integrations
        SET encrypted_credentials = NULL,
+           key_version = NULL,
+           token_expires_at = NULL,
            connection_status = 'disconnected',
            auth_status = 'not_configured',
            capability_status = ?,
            health_status = 'unavailable',
            granted_permissions_json = '[]',
+           probe_backoff_failures = 0,
+           next_probe_at = NULL,
            last_error = 'Disconnected by user.',
            updated_at = ?
        WHERE id = ?`,
@@ -158,6 +205,11 @@ export class IntegrationsVault {
     if (row.auth_status === 'expired') {
       throw new Error(`Integration '${id}' credentials are expired. Re-authentication required.`);
     }
+    const expiresIso = this.db.toIso(row.token_expires_at);
+    if (expiresIso && new Date(expiresIso).getTime() <= Date.now()) {
+      await this.markExpired(id, 'Stored access token has expired.');
+      throw new Error(`Integration '${id}' credentials are expired. Re-authentication required.`);
+    }
     const perm = await this.db.queryOne<{ allowed_actions_json: unknown }>(
       `SELECT allowed_actions_json FROM integration_permissions
        WHERE integration_id = ? AND agent_id = ?`,
@@ -179,10 +231,177 @@ export class IntegrationsVault {
 
     const allowed = parseJsonField<string[]>(perm.allowed_actions_json, []);
     if (!allowed.includes(action)) {
+      await recordAuditEvent(this.db, {
+        actorId: agentId,
+        actorType: 'agent',
+        action: `integration.access:${action}`,
+        resourceType: 'integration',
+        resourceId: id,
+        outcome: 'denied',
+        metadata: { reason: 'action_scope_denied' },
+      });
       throw new Error(`Agent '${agentId}' is not permitted to perform '${action}' on '${id}'.`);
     }
 
-    return JSON.parse(decryptSecret(row.encrypted_credentials, this.masterKey)) as Record<string, string>;
+    const { plaintext } = this.keyring.decrypt(row.encrypted_credentials);
+    return JSON.parse(plaintext) as Record<string, string>;
+  }
+
+  /**
+   * Decrypts stored credentials for internal server lifecycle operations ONLY
+   * (e.g., OAuth token refresh, revocation, read-only health probes).
+   */
+  public async decryptForSystemLifecycle(id: string): Promise<{
+    credentials: Record<string, string>;
+    keyVersion: string;
+    tokenExpiresAt: string | null;
+    authStatus: IntegrationRow['auth_status'];
+  } | null> {
+    const row = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
+    if (!row || !row.encrypted_credentials) return null;
+    const { plaintext, keyId } = this.keyring.decrypt(row.encrypted_credentials);
+    return {
+      credentials: JSON.parse(plaintext) as Record<string, string>,
+      keyVersion: keyId,
+      tokenExpiresAt: this.db.toIso(row.token_expires_at),
+      authStatus: row.auth_status,
+    };
+  }
+
+  /**
+   * Safely rotates all stored encrypted credentials to the keyring's active key.
+   * - Protected by distributed advisory lock.
+   * - Verifies round-trip decryption before replacing ciphertext.
+   * - Uses conditional UPDATE per row so interrupted rotation stays recoverable.
+   * - Never logs secret values.
+   */
+  public async rotateEncryptionKeys(
+    actorId: string,
+    options?: { failAfterCount?: number },
+  ): Promise<RotationReport> {
+    const empty: RotationReport = {
+      lockAcquired: false,
+      activeKeyId: this.keyring.activeKeyId,
+      scanned: 0,
+      rotated: 0,
+      alreadyCurrent: 0,
+      failed: 0,
+      errors: [],
+    };
+
+    const locked = await this.db.withAdvisoryLock('vanta:key_rotation', async () => {
+      const report: RotationReport = { ...empty, lockAcquired: true };
+      const rows = await this.db.query<{ id: string; encrypted_credentials: string }>(
+        'SELECT id, encrypted_credentials FROM integrations WHERE encrypted_credentials IS NOT NULL ORDER BY id ASC',
+      );
+      report.scanned = rows.length;
+
+      for (const row of rows) {
+        if (options?.failAfterCount !== undefined && report.rotated >= options.failAfterCount) {
+          report.failed += 1;
+          report.errors.push({ integrationId: row.id, error: 'Simulated interruption during key rotation.' });
+          break;
+        }
+
+        try {
+          const currentKeyId = this.keyring.extractKeyId(row.encrypted_credentials);
+          if (currentKeyId === this.keyring.activeKeyId) {
+            report.alreadyCurrent += 1;
+            continue;
+          }
+
+          const { plaintext } = this.keyring.decrypt(row.encrypted_credentials);
+          const reEncrypted = this.keyring.encrypt(plaintext);
+          // Mandatory round-trip verification BEFORE replacing persisted ciphertext
+          const verified = this.keyring.decrypt(reEncrypted.ciphertext);
+          if (verified.plaintext !== plaintext || verified.keyId !== this.keyring.activeKeyId) {
+            throw new Error('Round-trip verification failed after re-encryption.');
+          }
+
+          const res = await this.db.execute(
+            `UPDATE integrations
+             SET encrypted_credentials = ?, key_version = ?, updated_at = ?
+             WHERE id = ? AND encrypted_credentials = ?`,
+            [reEncrypted.ciphertext, reEncrypted.keyId, nowIso(), row.id, row.encrypted_credentials],
+          );
+
+          if (res.changes === 1) {
+            report.rotated += 1;
+          } else {
+            report.failed += 1;
+            report.errors.push({ integrationId: row.id, error: 'Concurrent credential modification detected; skipped.' });
+          }
+        } catch (err) {
+          report.failed += 1;
+          report.errors.push({ integrationId: row.id, error: (err as Error).message });
+        }
+      }
+
+      await recordAuditEvent(this.db, {
+        actorId,
+        actorType: 'system',
+        action: 'vault.key_rotation',
+        resourceType: 'keyring',
+        resourceId: this.keyring.activeKeyId,
+        outcome: report.failed === 0 ? 'success' : 'failure',
+        metadata: {
+          activeKeyId: report.activeKeyId,
+          scanned: report.scanned,
+          rotated: report.rotated,
+          alreadyCurrent: report.alreadyCurrent,
+          failed: report.failed,
+        },
+      });
+
+      return report;
+    });
+
+    return locked.acquired && locked.result ? locked.result : empty;
+  }
+
+  /**
+   * Checks whether an old key version can be safely retired (zero stored records reference it).
+   */
+  public async canRetireKey(keyId: string): Promise<{
+    canRetire: boolean;
+    dependentIntegrations: string[];
+    reason: string;
+  }> {
+    if (keyId === this.keyring.activeKeyId) {
+      return {
+        canRetire: false,
+        dependentIntegrations: [],
+        reason: `Key '${keyId}' is the active encryption key and cannot be retired.`,
+      };
+    }
+
+    const rows = await this.db.query<{ id: string; encrypted_credentials: string }>(
+      'SELECT id, encrypted_credentials FROM integrations WHERE encrypted_credentials IS NOT NULL',
+    );
+    const dependents: string[] = [];
+    for (const row of rows) {
+      try {
+        if (this.keyring.extractKeyId(row.encrypted_credentials) === keyId) {
+          dependents.push(row.id);
+        }
+      } catch {
+        dependents.push(`${row.id}:unparseable_envelope`);
+      }
+    }
+
+    if (dependents.length > 0) {
+      return {
+        canRetire: false,
+        dependentIntegrations: dependents,
+        reason: `Cannot retire key '${keyId}' because ${dependents.length} integration record(s) still depend on it.`,
+      };
+    }
+
+    return {
+      canRetire: true,
+      dependentIntegrations: [],
+      reason: `No encrypted records depend on key '${keyId}'. Safe to remove from VANTA_KEYRING_JSON.`,
+    };
   }
 
   public async inspectLocalRepositoryReadonly(repoRoot = process.cwd()): Promise<{

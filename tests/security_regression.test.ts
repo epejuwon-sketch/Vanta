@@ -12,8 +12,10 @@ import { AnthropicProvider } from '../src/server/ai/providers/anthropic.js';
 import { LocalRulePlannerProvider } from '../src/server/ai/providers/localPlanner.js';
 import { redactObject } from '../src/server/crypto.js';
 import { KillSwitchError, PolicyBlockError } from '../src/server/engine/autonomyEngine.js';
+import { Keyring } from '../src/server/crypto/keyring.js';
 
 function makeConfig(): AppConfig {
+  const masterKey = crypto.randomBytes(32);
   return {
     port: 0,
     nodeEnv: 'test',
@@ -32,11 +34,21 @@ function makeConfig(): AppConfig {
     taskHeartbeatMs: 3_000,
     cookieSecure: false,
     allowedOrigins: ['http://localhost:4320'],
-    masterKey: crypto.randomBytes(32),
+    masterKey,
     masterKeyIsEphemeral: true,
+    keyring: Keyring.fromSingleKey(masterKey, 'k1'),
     sessionTtlHours: 24,
     aiKeys: { gemini: null, openai: null, anthropic: null },
     defaultModels: { gemini: 'gemini-2.0-flash', openai: 'gpt-4o-mini', anthropic: 'claude-3-5-sonnet-latest' },
+    caravanApi: { baseUrl: null, token: null },
+    oauthClients: {
+      googleClientId: null,
+      googleClientSecret: null,
+      metaAppId: null,
+      metaAppSecret: null,
+      githubClientId: null,
+      githubClientSecret: null,
+    },
     postgresConfigured: false,
     supabaseConfigured: false,
     trustProxy: false,
