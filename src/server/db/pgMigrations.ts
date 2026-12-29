@@ -130,7 +130,83 @@ const REQUIRED_TABLES = [
   'funding_opportunities',
   'campaigns',
   'outbound_idempotency',
+  'oauth_states',
+  'health_probe_history',
+  'provider_verifications',
+  'caravan_intelligence_snapshots',
 ];
+
+export interface MigrationStatusReport {
+  expected: string[];
+  applied: string[];
+  pending: string[];
+  checksumDrifts: string[];
+  schemaCompatible: boolean;
+  missingTables: string[];
+  missingLeaseColumns: string[];
+}
+
+export async function inspectPostgresMigrationStatus(
+  pool: pg.Pool,
+  migrationsDir = path.resolve(process.cwd(), 'db', 'migrations', 'postgres'),
+): Promise<MigrationStatusReport> {
+  const files = fs.existsSync(migrationsDir)
+    ? fs
+        .readdirSync(migrationsDir)
+        .filter((f) => /^\d+_.+\.sql$/.test(f))
+        .sort()
+    : [];
+  const expected = files.map((f) => f.replace(/\.sql$/, ''));
+  const expectedChecksums = new Map<string, string>();
+  for (const file of files) {
+    expectedChecksums.set(file.replace(/\.sql$/, ''), sha256(fs.readFileSync(path.join(migrationsDir, file), 'utf8')));
+  }
+
+  let appliedRows: Array<{ id: string; checksum: string }> = [];
+  try {
+    const res = await pool.query<{ id: string; checksum: string }>('SELECT id, checksum FROM schema_migrations ORDER BY id ASC');
+    appliedRows = res.rows;
+  } catch {
+    appliedRows = [];
+  }
+
+  const applied = appliedRows.map((r) => r.id);
+  const appliedSet = new Set(applied);
+  const pending = expected.filter((id) => !appliedSet.has(id));
+  const checksumDrifts: string[] = [];
+  for (const row of appliedRows) {
+    const disk = expectedChecksums.get(row.id);
+    if (disk && row.checksum && row.checksum !== disk) {
+      checksumDrifts.push(row.id);
+    }
+  }
+
+  const tablesRes = await pool.query<{ tablename: string }>(
+    `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`,
+  );
+  const presentTables = new Set(tablesRes.rows.map((r) => r.tablename));
+  const missingTables = REQUIRED_TABLES.filter((t) => !presentTables.has(t));
+
+  const leaseColRes = await pool.query<{ column_name: string }>(
+    `SELECT column_name FROM information_schema.columns
+     WHERE table_name = 'tasks'
+       AND column_name IN ('lease_token', 'fence_version', 'lease_expires_at', 'external_effect_state')`,
+  );
+  const presentCols = new Set(leaseColRes.rows.map((r) => r.column_name));
+  const missingLeaseColumns = ['lease_token', 'fence_version', 'lease_expires_at', 'external_effect_state'].filter(
+    (c) => !presentCols.has(c),
+  );
+
+  return {
+    expected,
+    applied,
+    pending,
+    checksumDrifts,
+    schemaCompatible: missingTables.length === 0 && missingLeaseColumns.length === 0 && checksumDrifts.length === 0,
+    missingTables,
+    missingLeaseColumns,
+  };
+}
 
 async function verifyRequiredSchema(client: pg.PoolClient): Promise<void> {
   const res = await client.query<{ tablename: string }>(

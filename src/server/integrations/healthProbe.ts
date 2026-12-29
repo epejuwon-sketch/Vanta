@@ -46,14 +46,26 @@ export class IntegrationHealthProbeRunner {
         token_expires_at: unknown;
         next_probe_at: unknown;
         probe_backoff_failures: unknown;
+        disabled?: unknown;
       }>(
-        `SELECT id, encrypted_credentials, token_expires_at, next_probe_at, probe_backoff_failures
+        `SELECT id, encrypted_credentials, token_expires_at, next_probe_at, probe_backoff_failures, disabled
          FROM integrations
          WHERE encrypted_credentials IS NOT NULL`,
       );
 
       const outcomes: ProbeOutcome[] = [];
       for (const row of rows) {
+        if (this.db.fromBool(row.disabled)) {
+          outcomes.push({
+            integrationId: row.id,
+            status: 'skipped',
+            httpStatus: null,
+            latencyMs: 0,
+            error: 'Integration is disabled by operator.',
+            nextProbeAt: null,
+          });
+          continue;
+        }
         const nextProbeIso = this.db.toIso(row.next_probe_at);
         if (nextProbeIso && new Date(nextProbeIso).getTime() > new Date(now).getTime()) {
           outcomes.push({
@@ -224,6 +236,7 @@ export class IntegrationHealthProbeRunner {
         : Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** Math.min(failures, 10));
     const nextProbeAt = new Date(Date.now() + backoffMs).toISOString();
 
+    const failureCategory = isOk ? null : status;
     await this.db.execute(
       `UPDATE integrations
        SET health_status = ?,
@@ -234,6 +247,8 @@ export class IntegrationHealthProbeRunner {
            probe_backoff_failures = ?,
            last_probe_latency_ms = ?,
            last_success_at = CASE WHEN ? = 'healthy' THEN ? ELSE last_success_at END,
+           last_verified_at = CASE WHEN ? = 'healthy' THEN ? ELSE last_verified_at END,
+           last_failure_category = ?,
            last_error = ?,
            updated_at = ?
        WHERE id = ?`,
@@ -248,6 +263,9 @@ export class IntegrationHealthProbeRunner {
         latencyMs,
         status,
         ts,
+        status,
+        ts,
+        failureCategory,
         error,
         ts,
         integrationId,

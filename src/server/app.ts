@@ -24,6 +24,8 @@ import { IntegrationsVault } from './integrations/vault.js';
 import { OAuthLifecycleService } from './integrations/oauthService.js';
 import { IntegrationHealthProbeRunner } from './integrations/healthProbe.js';
 import { CaravanReadOnlyConnector } from './integrations/caravanConnector.js';
+import { CaravanIntelligenceService, type CaravanIntelCategory } from './integrations/caravanIntelligence.js';
+import { collectDatabaseDiagnostics } from './db/diagnostics.js';
 import { AgentRunner } from './agents/runner.js';
 import { AutonomyEngine, KillSwitchError, PolicyBlockError } from './engine/autonomyEngine.js';
 import { MemoryService } from './memory/memoryService.js';
@@ -59,6 +61,7 @@ export interface VantaContext {
   oauth: OAuthLifecycleService;
   healthProbes: IntegrationHealthProbeRunner;
   caravanConnector: CaravanReadOnlyConnector;
+  caravanIntelligence: CaravanIntelligenceService;
   agentRunner: AgentRunner;
   engine: AutonomyEngine;
   memory: MemoryService;
@@ -81,6 +84,24 @@ export function createVantaApp(
     token: config.caravanApi.token,
     requireHttps: config.isProd,
   });
+  let caravanOrigin: string | null = null;
+  if (config.caravanApi.baseUrl) {
+    try {
+      caravanOrigin = new URL(config.caravanApi.baseUrl).origin;
+    } catch {
+      caravanOrigin = null;
+    }
+  }
+  const caravanIntelligence = new CaravanIntelligenceService(
+    db,
+    caravanConnector,
+    {
+      healthPath: config.caravanApi.healthPath ?? null,
+      opportunitiesPath: config.caravanApi.opportunitiesPath ?? null,
+      metricsPath: config.caravanApi.metricsPath ?? null,
+    },
+    caravanOrigin,
+  );
   const agentRunner = new AgentRunner(db, vault);
   const engine = new AutonomyEngine(db, policy, aiRouter, agentRunner, {
     workerId: config.workerId,
@@ -104,6 +125,7 @@ export function createVantaApp(
     oauth,
     healthProbes,
     caravanConnector,
+    caravanIntelligence,
     agentRunner,
     engine,
     memory,
@@ -115,9 +137,11 @@ export function createVantaApp(
   app.use('/api/*', rateLimitMiddleware(180, 60_000, config.trustProxy));
   app.use('/api/*', csrfOriginMiddleware(config.allowedOrigins));
 
-  // Public minimal health probe
+  // Public minimal health probe (with query latency, never exposing secrets)
   app.get('/api/v1/health', async (c) => {
+    const start = Date.now();
     const dbOk = await db.isHealthy();
+    const dbLatencyMs = dbOk ? Date.now() - start : null;
     let killSwitchActive: boolean | null = null;
     if (dbOk) {
       try {
@@ -134,6 +158,7 @@ export function createVantaApp(
           dialect: db.dialect,
           engine: db.dialect === 'postgres' ? 'postgresql (pg pool)' : 'sqlite (node:sqlite)',
           healthy: dbOk,
+          latencyMs: dbLatencyMs,
           pool: db.getPoolStats(),
           postgresConfigured: config.postgresConfigured,
         },
@@ -744,9 +769,96 @@ export function createVantaApp(
       mode: 'read_only',
       capabilityStatus: caravanConnector.isConfigured() ? 'partially_operational' : 'awaiting_configuration',
       note: caravanConnector.isConfigured()
-        ? 'Read-only CARAVAN connector configured. No write endpoints exist in v0.3.'
+        ? 'Read-only CARAVAN connector configured. No write endpoints exist in v0.4.'
         : 'CARAVAN_API_BASE_URL and CARAVAN_API_TOKEN are not configured. No live data fabricated.',
     });
+  });
+
+  // v0.4 Integration observability: toggle disabled state & detailed secret-free diagnostics
+  api.post('/integrations/:id/toggle', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      const body = (await c.req.json()) as { disabled?: boolean };
+      if (typeof body.disabled !== 'boolean') {
+        return c.json({ error: 'disabled (boolean) is required.' }, 400);
+      }
+      const integration = await vault.setDisabled(c.req.param('id'), body.disabled, c.get('user').id);
+      return c.json({ integration });
+    } catch (err) {
+      return handleApiError(c, err, 404);
+    }
+  });
+
+  api.get('/integrations/:id/diagnostics', async (c) => {
+    const diag = await vault.getDiagnostics(c.req.param('id'));
+    if (!diag) return c.json({ error: 'Integration not found.' }, 404);
+    return c.json(diag);
+  });
+
+  // v0.4 AI Provider live-verification workflow & verification history
+  api.get('/ai/verifications', async (c) => {
+    try {
+      const rows = await db.query(
+        'SELECT * FROM provider_verifications ORDER BY checked_at DESC LIMIT 50',
+      );
+      return c.json({ verifications: rows });
+    } catch {
+      return c.json({ verifications: [] });
+    }
+  });
+
+  api.post('/ai/providers/:id/verify', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'Live provider verification is paused while global emergency kill switch is active.' }, 409);
+    }
+    const providerId = c.req.param('id') as AIProviderId;
+    if (!['gemini', 'openai', 'anthropic', 'local_rule_planner'].includes(providerId)) {
+      return c.json({ error: `Unknown AI provider '${providerId}'.` }, 400);
+    }
+    let body: { model?: string; mode?: 'metadata_health_check' | 'minimal_prompt_probe' } = {};
+    try {
+      body = (await c.req.json()) as typeof body;
+    } catch {
+      body = {};
+    }
+    const settings = await auth.getSettings(c.get('user').id);
+    const result = await aiRouter.verifyProviderLive(providerId, c.get('user').id, {
+      model: body.model,
+      mode: body.mode ?? 'metadata_health_check',
+      dailyAiCostCapUsd:
+        typeof settings.dailyAiCostCapUsd === 'number' ? settings.dailyAiCostCapUsd : undefined,
+    });
+    return c.json({ verification: result }, result.status === 'failed' ? 502 : 200);
+  });
+
+  // v0.4 Hosted database diagnostics (never exposes DATABASE_URL or credentials)
+  api.get('/diagnostics/database', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    const diagnostics = await collectDatabaseDiagnostics(db, config, policy, {
+      workerId: engine.workerId,
+      leaseDurationMs: engine.leaseDurationMs,
+      heartbeatIntervalMs: engine.heartbeatIntervalMs,
+    });
+    return c.json({ diagnostics });
+  });
+
+  // v0.4 CARAVAN read-only intelligence layer (strictly GET-only, zero invented endpoints)
+  api.get('/caravan/intelligence', async (c) => {
+    return c.json({
+      status: caravanIntelligence.getStatus(),
+      snapshots: await caravanIntelligence.listRecentSnapshots(20),
+    });
+  });
+
+  api.post('/caravan/intelligence/fetch', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'CARAVAN intelligence reads are paused while global emergency kill switch is active.' }, 409);
+    }
+    const body = (await c.req.json()) as { category?: string };
+    const category = body.category as CaravanIntelCategory;
+    if (!['health', 'opportunities', 'metrics'].includes(category)) {
+      return c.json({ error: "category must be one of 'health', 'opportunities', or 'metrics'." }, 400);
+    }
+    const result = await caravanIntelligence.fetchCategory(category);
+    return c.json({ result }, result.status === 'error' || result.status === 'schema_error' ? 502 : 200);
   });
 
   api.get('/finance', async (c) => {

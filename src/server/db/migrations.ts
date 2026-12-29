@@ -470,7 +470,51 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_health_probe_integration_time ON health_probe_history(integration_id, checked_at DESC);
     `,
   },
+  {
+    id: '0005_v04_readiness_observability',
+    sql: `
+      ALTER TABLE integrations ADD COLUMN last_verified_at TEXT;
+      ALTER TABLE integrations ADD COLUMN last_failure_category TEXT;
+      ALTER TABLE integrations ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;
+
+      CREATE TABLE IF NOT EXISTS provider_verifications (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        verification_mode TEXT NOT NULL DEFAULT 'metadata_health_check',
+        status TEXT NOT NULL,
+        http_status INTEGER,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        failure_category TEXT,
+        error_summary TEXT,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        verified_by TEXT NOT NULL,
+        checked_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_provider_verifications_provider_time
+        ON provider_verifications(provider, checked_at DESC);
+
+      CREATE TABLE IF NOT EXISTS caravan_intelligence_snapshots (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        endpoint_path TEXT NOT NULL,
+        source_origin TEXT NOT NULL,
+        http_status INTEGER,
+        schema_valid INTEGER NOT NULL DEFAULT 0,
+        injection_flagged INTEGER NOT NULL DEFAULT 0,
+        injection_reasons_json TEXT NOT NULL DEFAULT '[]',
+        record_count INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT,
+        error_summary TEXT,
+        fetched_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_caravan_intel_category_time
+        ON caravan_intelligence_snapshots(category, fetched_at DESC);
+    `,
+  },
 ];
+
+export const SQLITE_MIGRATION_IDS = MIGRATIONS.map((m) => m.id);
 
 export function runMigrations(db: DatabaseSync): void {
   db.exec(`

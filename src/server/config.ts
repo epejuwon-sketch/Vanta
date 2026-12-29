@@ -40,6 +40,14 @@ export interface AppConfig {
   caravanApi: {
     baseUrl: string | null;
     token: string | null;
+    healthPath?: string | null;
+    opportunitiesPath?: string | null;
+    metricsPath?: string | null;
+  };
+  backupConfig?: {
+    provider: string | null;
+    schedule: string | null;
+    retentionDays: number | null;
   };
   oauthClients: {
     googleClientId: string | null;
@@ -191,13 +199,23 @@ export function loadConfig(): AppConfig {
       anthropic: process.env.ANTHROPIC_API_KEY?.trim() || null,
     },
     defaultModels: {
-      gemini: process.env.GEMINI_MODEL?.trim() || 'gemini-2.0-flash',
+      gemini: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
       openai: process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini',
       anthropic: process.env.ANTHROPIC_MODEL?.trim() || 'claude-3-5-sonnet-latest',
     },
     caravanApi: {
       baseUrl: process.env.CARAVAN_API_BASE_URL?.trim() || null,
       token: process.env.CARAVAN_API_TOKEN?.trim() || null,
+      healthPath: process.env.CARAVAN_HEALTH_PATH?.trim() || null,
+      opportunitiesPath: process.env.CARAVAN_OPPORTUNITIES_PATH?.trim() || null,
+      metricsPath: process.env.CARAVAN_METRICS_PATH?.trim() || null,
+    },
+    backupConfig: {
+      provider: process.env.VANTA_BACKUP_PROVIDER?.trim() || null,
+      schedule: process.env.VANTA_BACKUP_SCHEDULE?.trim() || null,
+      retentionDays: process.env.VANTA_BACKUP_RETENTION_DAYS?.trim()
+        ? parseIntInRange(process.env.VANTA_BACKUP_RETENTION_DAYS, 30, 1, 3650, 'VANTA_BACKUP_RETENTION_DAYS')
+        : null,
     },
     oauthClients: {
       googleClientId: process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() || null,

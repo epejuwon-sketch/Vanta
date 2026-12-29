@@ -3,7 +3,7 @@ import { nowIso, uid } from '../db/types.js';
 import type { AIProviderId, AIProviderStatus } from '../../shared/types.js';
 import type { AIProviderAdapter, StructuredPlanResult } from './providerTypes.js';
 import { ExecutionPlanSchema } from './providerTypes.js';
-import { GeminiProvider } from './providers/gemini.js';
+import { GeminiProvider, ProviderRequestError } from './providers/gemini.js';
 import { OpenAIProvider } from './providers/openai.js';
 import { AnthropicProvider } from './providers/anthropic.js';
 import { LocalRulePlannerProvider } from './providers/localPlanner.js';
@@ -27,9 +27,39 @@ Rules:
   "warnings": ["string"]
 }`;
 
+import { recordAuditEvent } from '../audit.js';
+
+export interface ProviderVerificationResult {
+  provider: AIProviderId;
+  model: string;
+  verificationMode: 'metadata_health_check' | 'minimal_prompt_probe';
+  status: 'verified' | 'awaiting_configuration' | 'failed';
+  configured: boolean;
+  connected: boolean;
+  healthy: boolean;
+  verified: boolean;
+  httpStatus: number | null;
+  latencyMs: number;
+  failureCategory: string | null;
+  error: string | null;
+  estimatedCostUsd: number;
+  checkedAt: string;
+}
+
 export class AIRouter {
   private readonly providers: Map<AIProviderId, AIProviderAdapter>;
-  private readonly healthState = new Map<AIProviderId, { status: 'healthy' | 'unavailable' | 'unknown'; lastError: string | null }>();
+  private readonly healthState = new Map<
+    AIProviderId,
+    {
+      status: 'healthy' | 'unavailable' | 'unknown';
+      connected: boolean;
+      verified: boolean;
+      lastVerifiedAt: string | null;
+      lastHealthCheckAt: string | null;
+      lastFailureCategory: string | null;
+      lastError: string | null;
+    }
+  >();
 
   constructor(
     private readonly db: DatabaseAdapter,
@@ -44,41 +74,367 @@ export class AIRouter {
     ];
     this.providers = new Map(list.map((p) => [p.id, p]));
     for (const p of list) {
+      const isLocal = p.id === 'local_rule_planner';
+      const configured = p.isConfigured();
       this.healthState.set(p.id, {
-        status: p.isConfigured() ? (p.id === 'local_rule_planner' ? 'healthy' : 'unknown') : 'unavailable',
-        lastError: p.isConfigured() ? null : 'API key not configured in server environment.',
+        status: isLocal ? 'healthy' : configured ? 'unknown' : 'unavailable',
+        connected: isLocal,
+        verified: isLocal,
+        lastVerifiedAt: null,
+        lastHealthCheckAt: null,
+        lastFailureCategory: configured ? null : 'missing_credentials',
+        lastError: configured ? null : 'API key not configured in server environment.',
       });
+    }
+  }
+
+  public async hydrateVerificationState(): Promise<void> {
+    try {
+      const rows = await this.db.query<{
+        provider: AIProviderId;
+        status: string;
+        failure_category: string | null;
+        error_summary: string | null;
+        checked_at: unknown;
+      }>(
+        `SELECT provider, status, failure_category, error_summary, checked_at
+         FROM provider_verifications
+         ORDER BY checked_at DESC
+         LIMIT 40`,
+      );
+      const seen = new Set<string>();
+      for (const row of rows) {
+        if (seen.has(row.provider)) continue;
+        seen.add(row.provider);
+        const provider = this.providers.get(row.provider);
+        if (!provider || !provider.isConfigured()) continue;
+        const checkedAt = this.db.toIso(row.checked_at);
+        const ok = row.status === 'verified';
+        this.healthState.set(row.provider, {
+          status: ok ? 'healthy' : 'unavailable',
+          connected: ok,
+          verified: ok,
+          lastVerifiedAt: ok ? checkedAt : null,
+          lastHealthCheckAt: checkedAt,
+          lastFailureCategory: ok ? null : row.failure_category,
+          lastError: ok ? null : row.error_summary,
+        });
+      }
+    } catch {
+      // Ignore if migration not yet applied in standalone unit test
     }
   }
 
   public listProviderStatuses(): AIProviderStatus[] {
     return Array.from(this.providers.values()).map((p) => {
-      const health = this.healthState.get(p.id) ?? { status: 'unknown', lastError: null };
+      const isLocal = p.id === 'local_rule_planner';
       const configured = p.isConfigured();
+      const health = this.healthState.get(p.id) ?? {
+        status: isLocal ? 'healthy' : 'unknown',
+        connected: isLocal,
+        verified: isLocal,
+        lastVerifiedAt: null,
+        lastHealthCheckAt: null,
+        lastFailureCategory: configured ? null : 'missing_credentials',
+        lastError: null,
+      };
+      // Truthful readiness: a configured API key is NOT 'operational' until verified by a live check!
+      const capabilityStatus = isLocal
+        ? 'operational'
+        : !configured
+          ? 'awaiting_configuration'
+          : health.verified && health.status === 'healthy'
+            ? 'operational'
+            : health.status === 'unavailable'
+              ? 'unavailable'
+              : 'partially_operational';
+
+      const nextRecommendedAction = isLocal
+        ? 'Built-in deterministic fallback ready.'
+        : !configured
+          ? `Set ${p.id.toUpperCase()}_API_KEY in server environment variables.`
+          : !health.verified
+            ? p.id === 'gemini'
+              ? 'Run live Gemini verification check to confirm credentials and model access.'
+              : 'Send a controlled test request once credentials are configured.'
+            : health.status === 'healthy'
+              ? 'Verified and healthy.'
+              : `Check provider status or rotate ${p.id.toUpperCase()}_API_KEY (${health.lastFailureCategory ?? 'error'}).`;
+
       return {
         id: p.id,
         label: p.label,
         configured,
-        capabilityStatus:
-          p.id === 'local_rule_planner'
-            ? 'operational'
-            : configured
-              ? health.status === 'unavailable'
-                ? 'unavailable'
-                : 'operational'
-              : 'awaiting_configuration',
+        connected: configured ? health.connected : false,
+        verified: isLocal ? true : configured ? health.verified : false,
+        capabilityStatus,
         selectedModel: p.defaultModel,
         availableModels: p.availableModels,
         healthStatus: configured ? health.status : 'unavailable',
+        lastVerifiedAt: health.lastVerifiedAt,
+        lastHealthCheckAt: health.lastHealthCheckAt,
+        lastFailureCategory: configured ? health.lastFailureCategory : 'missing_credentials',
         lastError: health.lastError,
-        note:
-          p.id === 'local_rule_planner'
-            ? 'Built-in deterministic planner used when no external LLM key is configured. Does not make network calls or fabricate LLM reasoning.'
-            : configured
-              ? 'Server-side API key detected. Keys are never exposed to the browser.'
-              : 'No server API key configured. Select provider after adding the key to your environment.',
+        requiresAdultAccount: p.id !== 'local_rule_planner',
+        nextRecommendedAction,
+        note: isLocal
+          ? 'Built-in deterministic planner used when no external LLM key is configured. Does not make network calls or fabricate LLM reasoning.'
+          : !configured
+            ? 'No server API key configured. Provider stays awaiting_configuration.'
+            : health.verified
+              ? 'Server-side key detected and verified by an authenticated check. Keys are never exposed to the browser.'
+              : 'Server-side key detected, but NOT yet live-verified. Do not treat as connected until verification succeeds.',
       };
     });
+  }
+
+  /**
+   * Safe live-verification workflow (currently implemented for Gemini metadata check
+   * with optional bounded minimal prompt probe). NEVER exposes API keys.
+   */
+  public async verifyProviderLive(
+    providerId: AIProviderId,
+    actorId: string,
+    options?: {
+      model?: string;
+      mode?: 'metadata_health_check' | 'minimal_prompt_probe';
+      timeoutMs?: number;
+      dailyAiCostCapUsd?: number;
+    },
+  ): Promise<ProviderVerificationResult> {
+    const provider = this.providers.get(providerId);
+    const checkedAt = nowIso();
+    const mode = options?.mode ?? 'metadata_health_check';
+
+    if (!provider || providerId === 'local_rule_planner') {
+      return {
+        provider: providerId,
+        model: provider?.defaultModel ?? 'local-rule-v1',
+        verificationMode: mode,
+        status: providerId === 'local_rule_planner' ? 'verified' : 'failed',
+        configured: providerId === 'local_rule_planner',
+        connected: providerId === 'local_rule_planner',
+        healthy: providerId === 'local_rule_planner',
+        verified: providerId === 'local_rule_planner',
+        httpStatus: null,
+        latencyMs: 0,
+        failureCategory: providerId === 'local_rule_planner' ? null : 'unsupported_provider',
+        error: providerId === 'local_rule_planner' ? null : `Unsupported provider '${providerId}'.`,
+        estimatedCostUsd: 0,
+        checkedAt,
+      };
+    }
+
+    const model = options?.model?.trim() || provider.defaultModel;
+    if (!provider.isConfigured()) {
+      return {
+        provider: providerId,
+        model,
+        verificationMode: mode,
+        status: 'awaiting_configuration',
+        configured: false,
+        connected: false,
+        healthy: false,
+        verified: false,
+        httpStatus: null,
+        latencyMs: 0,
+        failureCategory: 'missing_credentials',
+        error: `${provider.label} API key is not configured in server environment.`,
+        estimatedCostUsd: 0,
+        checkedAt,
+      };
+    }
+
+    if (!provider.availableModels.includes(model)) {
+      const error = `Model '${model}' is not in the approved allowlist for ${provider.label}.`;
+      await this.persistVerification({
+        provider: providerId,
+        model,
+        verificationMode: mode,
+        status: 'failed',
+        httpStatus: null,
+        latencyMs: 0,
+        failureCategory: 'model_not_allowed',
+        errorSummary: error,
+        estimatedCostUsd: 0,
+        verifiedBy: actorId,
+        checkedAt,
+      });
+      return {
+        provider: providerId,
+        model,
+        verificationMode: mode,
+        status: 'failed',
+        configured: true,
+        connected: false,
+        healthy: false,
+        verified: false,
+        httpStatus: null,
+        latencyMs: 0,
+        failureCategory: 'model_not_allowed',
+        error,
+        estimatedCostUsd: 0,
+        checkedAt,
+      };
+    }
+
+    const timeoutMs = Math.min(10_000, Math.max(500, options?.timeoutMs ?? 5_000));
+    let healthy = false;
+    let httpStatus: number | null = null;
+    let latencyMs = 0;
+    let failureCategory: string | null = null;
+    let error: string | null = null;
+    let estimatedCostUsd = 0;
+
+    if (mode === 'metadata_health_check' && provider instanceof GeminiProvider) {
+      const hc = await provider.healthCheck(timeoutMs);
+      healthy = hc.healthy;
+      httpStatus = hc.statusCode;
+      latencyMs = hc.latencyMs;
+      if (!hc.healthy) {
+        failureCategory =
+          hc.statusCode === 401 || hc.statusCode === 403
+            ? 'auth'
+            : hc.statusCode === 429
+              ? 'rate_limit'
+              : hc.error?.toLowerCase().includes('timed out')
+                ? 'timeout'
+                : 'outage';
+        error = redactSecrets(hc.error ?? 'Health check failed.');
+      }
+    } else if (mode === 'minimal_prompt_probe') {
+      // Check daily AI cost cap before executing even a tiny prompt probe
+      if (typeof options?.dailyAiCostCapUsd === 'number' && options.dailyAiCostCapUsd >= 0) {
+        const dayStart = `${nowIso().slice(0, 10)}T00:00:00.000Z`;
+        const spendRow = await this.db.queryOne<{ spend: unknown }>(
+          'SELECT COALESCE(SUM(estimated_cost_usd), 0) AS spend FROM usage_records WHERE created_at >= ?',
+          [dayStart],
+        );
+        if (this.db.toNum(spendRow?.spend) >= options.dailyAiCostCapUsd) {
+          failureCategory = 'cost_cap_exceeded';
+          error = `Daily AI cost cap ($${options.dailyAiCostCapUsd.toFixed(2)}) reached; verification probe skipped.`;
+        }
+      }
+      if (!failureCategory) {
+        try {
+          const res = await provider.generate({
+            systemPrompt: 'Return strictly {"ok":true}',
+            userPrompt: 'ping',
+            model,
+            temperature: 0,
+            maxTokens: 32,
+            timeoutMs,
+          });
+          healthy = true;
+          httpStatus = 200;
+          latencyMs = res.latencyMs;
+          estimatedCostUsd = res.estimatedCostUsd;
+        } catch (err) {
+          if (err instanceof ProviderRequestError) {
+            failureCategory = err.category;
+            httpStatus = err.statusCode;
+            error = redactSecrets(err.message);
+          } else {
+            failureCategory = 'provider_error';
+            error = redactSecrets((err as Error).message || 'Verification probe failed.');
+          }
+        }
+      }
+    } else {
+      failureCategory = 'metadata_check_unsupported';
+      error = `${provider.label} does not have a zero-cost metadata health endpoint configured. Use minimal_prompt_probe after authorising usage.`;
+    }
+
+    const status: ProviderVerificationResult['status'] = healthy ? 'verified' : 'failed';
+    this.healthState.set(providerId, {
+      status: healthy ? 'healthy' : 'unavailable',
+      connected: healthy,
+      verified: healthy,
+      lastVerifiedAt: healthy ? checkedAt : this.healthState.get(providerId)?.lastVerifiedAt ?? null,
+      lastHealthCheckAt: checkedAt,
+      lastFailureCategory: failureCategory,
+      lastError: error,
+    });
+
+    await this.persistVerification({
+      provider: providerId,
+      model,
+      verificationMode: mode,
+      status,
+      httpStatus,
+      latencyMs,
+      failureCategory,
+      errorSummary: error,
+      estimatedCostUsd,
+      verifiedBy: actorId,
+      checkedAt,
+    });
+
+    await recordAuditEvent(this.db, {
+      actorId,
+      actorType: 'user',
+      action: `ai_provider.verify:${providerId}`,
+      resourceType: 'ai_provider',
+      resourceId: providerId,
+      outcome: healthy ? 'success' : 'failure',
+      metadata: { model, mode, httpStatus, latencyMs, failureCategory, estimatedCostUsd },
+    });
+
+    return {
+      provider: providerId,
+      model,
+      verificationMode: mode,
+      status,
+      configured: true,
+      connected: healthy,
+      healthy,
+      verified: healthy,
+      httpStatus,
+      latencyMs,
+      failureCategory,
+      error,
+      estimatedCostUsd,
+      checkedAt,
+    };
+  }
+
+  private async persistVerification(entry: {
+    provider: string;
+    model: string;
+    verificationMode: string;
+    status: string;
+    httpStatus: number | null;
+    latencyMs: number;
+    failureCategory: string | null;
+    errorSummary: string | null;
+    estimatedCostUsd: number;
+    verifiedBy: string;
+    checkedAt: string;
+  }): Promise<void> {
+    try {
+      await this.db.execute(
+        `INSERT INTO provider_verifications (
+           id, provider, model, verification_mode, status, http_status, latency_ms,
+           failure_category, error_summary, estimated_cost_usd, verified_by, checked_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          uid(),
+          entry.provider,
+          entry.model,
+          entry.verificationMode,
+          entry.status,
+          entry.httpStatus,
+          entry.latencyMs,
+          entry.failureCategory,
+          entry.errorSummary,
+          entry.estimatedCostUsd,
+          entry.verifiedBy,
+          entry.checkedAt,
+        ],
+      );
+    } catch {
+      // Ignore if test schema lacks v0.4 table
+    }
   }
 
   public async planCommand(options: {
@@ -159,7 +515,18 @@ export class AIRouter {
           success: true,
           errorMessage: null,
         });
-        this.healthState.set(providerId, { status: 'healthy', lastError: null });
+        const prevHealth = this.healthState.get(providerId);
+        const ts = nowIso();
+        this.healthState.set(providerId, {
+          status: 'healthy',
+          connected: true,
+          verified: true,
+          lastVerifiedAt: ts,
+          lastHealthCheckAt: ts,
+          lastFailureCategory: null,
+          lastError: null,
+        });
+        void prevHealth;
 
         const usedFallback = providerId !== preferred;
         return {
@@ -178,8 +545,18 @@ export class AIRouter {
         };
       } catch (err) {
         const message = redactSecrets((err as Error).message || 'Provider error');
+        const failureCategory =
+          err instanceof ProviderRequestError ? err.category : message.toLowerCase().includes('invalid structured') ? 'invalid_response' : 'provider_error';
         errors.push(`${providerId}: ${message}`);
-        this.healthState.set(providerId, { status: 'unavailable', lastError: message });
+        this.healthState.set(providerId, {
+          status: 'unavailable',
+          connected: false,
+          verified: false,
+          lastVerifiedAt: this.healthState.get(providerId)?.lastVerifiedAt ?? null,
+          lastHealthCheckAt: nowIso(),
+          lastFailureCategory: failureCategory,
+          lastError: message,
+        });
         await this.recordUsage({
           provider: providerId,
           model,

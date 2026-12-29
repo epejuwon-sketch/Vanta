@@ -208,6 +208,18 @@ export interface IntegrationRecord {
   lastError: string | null;
   hasStoredSecret: boolean;
   updatedAt: string;
+  // v0.4 observability fields (optional-safe for backwards compatibility)
+  credentialConfigured?: boolean;
+  verified?: boolean;
+  disabled?: boolean;
+  lastProbeAt?: string | null;
+  nextProbeAt?: string | null;
+  lastProbeLatencyMs?: number | null;
+  lastVerifiedAt?: string | null;
+  lastFailureCategory?: string | null;
+  permissionLevel?: 'none' | 'read_only' | 'approval_gated';
+  requiresAdultAccount?: boolean;
+  nextRecommendedAction?: string;
 }
 
 export interface BudgetLineItem {
@@ -241,12 +253,52 @@ export interface AIProviderStatus {
   id: AIProviderId;
   label: string;
   configured: boolean;
+  connected?: boolean;
+  verified?: boolean;
   capabilityStatus: CapabilityStatus;
   selectedModel: string;
   availableModels: string[];
   healthStatus: 'healthy' | 'unavailable' | 'unknown';
+  lastVerifiedAt?: string | null;
+  lastHealthCheckAt?: string | null;
+  lastFailureCategory?: string | null;
   lastError: string | null;
+  requiresAdultAccount?: boolean;
+  nextRecommendedAction?: string;
   note: string;
+}
+
+export interface DatabaseDiagnostics {
+  dialect: 'sqlite' | 'postgres';
+  engine: string;
+  healthy: boolean;
+  latencyMs: number | null;
+  pool: { total: number; idle: number; waiting: number };
+  migrations: {
+    expected: string[];
+    applied: string[];
+    pending: string[];
+    checksumDrifts: string[];
+    schemaCompatible: boolean;
+    missingTables: string[];
+    missingLeaseColumns: string[];
+  };
+  backup: {
+    configured: boolean;
+    provider: string | null;
+    schedule: string | null;
+    retentionDays: number | null;
+    note: string;
+  };
+  recovery: {
+    workerId: string;
+    leaseDurationMs: number;
+    heartbeatIntervalMs: number;
+    expiredRunningTasks: number;
+    blockedUnknownEffectTasks: number;
+    killSwitchActive: boolean | null;
+  };
+  checkedAt: string;
 }
 
 export const CARAVAN_FUNDING_CATEGORIES = [

@@ -1031,6 +1031,20 @@ export class AutonomyEngine {
           estimatedCostNgn?: number;
         }>(step.input_json, {});
 
+        const agentMeta = await this.db.queryOne<{ denied_actions_json: unknown }>(
+          'SELECT denied_actions_json FROM agents WHERE id = ?',
+          [step.agent_id],
+        );
+        const deniedList = parseJsonField<string[]>(agentMeta?.denied_actions_json, []);
+        if (deniedList.includes(step.action_type)) {
+          const reason = `Action '${step.action_type}' is explicitly listed in denied_actions for agent '${step.agent_id}'.`;
+          await this.db.execute(
+            "UPDATE task_steps SET status = 'blocked', evidence_summary = ?, completed_at = ? WHERE id = ?",
+            [reason, nowIso(), step.id],
+          );
+          throw new PolicyBlockError(reason);
+        }
+
         const stepDecision = await this.policyEngine.evaluate({
           agentId: step.agent_id,
           actionType: step.action_type,
@@ -1107,19 +1121,23 @@ export class AutonomyEngine {
       } else {
         const msg = (err as Error).message || 'Execution error';
         const isPolicyOrKill = err instanceof PolicyBlockError || err instanceof KillSwitchError;
+        const hasUncertainEffect =
+          task.external_effect_state === 'in_flight' || task.external_effect_state === 'unknown';
         const retries = this.db.toNum(task.retry_count) + 1;
         const maxRetries = this.db.toNum(task.max_retries);
-        const canRetry = !isPolicyOrKill && retries <= maxRetries;
+        const canRetry = !isPolicyOrKill && !hasUncertainEffect && retries <= maxRetries;
         const backoffMs = Math.min(60_000, 1000 * 2 ** retries);
         const nextRetryAt = canRetry ? new Date(Date.now() + backoffMs).toISOString() : null;
-        const failStatus: TaskStatus = isPolicyOrKill ? 'blocked' : canRetry ? 'queued' : 'failed';
+        const failStatus: TaskStatus = isPolicyOrKill || hasUncertainEffect ? 'blocked' : canRetry ? 'queued' : 'failed';
         const failureClass = err instanceof KillSwitchError
           ? 'kill_switch'
           : err instanceof PolicyBlockError
             ? 'policy'
-            : canRetry
-              ? 'transient'
-              : 'permanent';
+            : hasUncertainEffect
+              ? 'unknown_external_effect'
+              : canRetry
+                ? 'transient'
+                : 'permanent';
         const failTs = nowIso();
 
         // Fenced failure write — cannot overwrite a newer worker's state!
@@ -1153,7 +1171,10 @@ export class AutonomyEngine {
         );
 
         if (res.changes === 1) {
-          await this.db.execute(`UPDATE agents SET status = 'idle', updated_at = ? WHERE id = ?`, [
+          // Do NOT flip agent back to 'idle' if global kill switch fired mid-step!
+          const nextAgentStatus = err instanceof KillSwitchError ? 'paused' : 'idle';
+          await this.db.execute(`UPDATE agents SET status = ?, updated_at = ? WHERE id = ?`, [
+            nextAgentStatus,
             failTs,
             task.assigned_agent_id,
           ]);

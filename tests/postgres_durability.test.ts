@@ -107,14 +107,14 @@ describe('REAL PostgreSQL Integration & Multi-Instance Durability Suite', { skip
       runPostgresMigrations(db1.pool),
       runPostgresMigrations(db2.pool),
     ]);
-    assert.equal(r1.applied.length + r2.applied.length, 3);
+    assert.equal(r1.applied.length + r2.applied.length, 4);
 
     // Verify RLS enabled on ALL public tables
     const rlsCheck = await db1.query<{ tablename: string; rowsecurity: boolean }>(
       `SELECT tablename, rowsecurity FROM pg_tables
        WHERE schemaname = 'public' AND tablename <> 'schema_migrations'`,
     );
-    assert.ok(rlsCheck.length >= 25);
+    assert.ok(rlsCheck.length >= 27);
     for (const row of rlsCheck) {
       assert.equal(row.rowsecurity, true, `Expected RLS enabled on table '${row.tablename}'`);
     }
@@ -472,6 +472,45 @@ describe('REAL PostgreSQL Integration & Multi-Instance Durability Suite', { skip
     } finally {
       globalThis.fetch = prevFetch;
     }
+
+    await db.close();
+  });
+
+  it('v0.4 PG diagnostics: reports latency, pool stats, schema compatibility, backup posture, and detects migration checksum drift', async () => {
+    const { collectDatabaseDiagnostics } = await import('../src/server/db/diagnostics.js');
+    const db = new PostgresAdapter({ connectionString: PG_TEST_URL!, maxPoolSize: 4 });
+    await resetSchema(db);
+    await runPostgresMigrations(db.pool);
+    await seedDatabase(db);
+
+    const cfg = makePgConfig(PG_TEST_URL!, 'pg-v04-diag');
+    const { ctx } = createVantaApp(cfg, db, { startWorker: false });
+
+    const diag = await collectDatabaseDiagnostics(db, cfg, ctx.policy, {
+      workerId: ctx.engine.workerId,
+      leaseDurationMs: ctx.engine.leaseDurationMs,
+      heartbeatIntervalMs: ctx.engine.heartbeatIntervalMs,
+    });
+    assert.equal(diag.healthy, true);
+    assert.equal(diag.dialect, 'postgres');
+    assert.equal(diag.migrations.schemaCompatible, true);
+    assert.equal(diag.migrations.applied.length, 4);
+    assert.equal(diag.migrations.pending.length, 0);
+    assert.equal(diag.migrations.checksumDrifts.length, 0);
+    assert.equal(diag.backup.configured, false);
+    assert.ok(typeof diag.latencyMs === 'number' && diag.latencyMs >= 0);
+
+    // Simulate migration checksum drift on disk vs DB history
+    await db.execute(
+      `UPDATE schema_migrations SET checksum = 'tampered-checksum-value' WHERE id = '0004_v04_readiness_observability'`,
+    );
+    const driftDiag = await collectDatabaseDiagnostics(db, cfg, ctx.policy, {
+      workerId: ctx.engine.workerId,
+      leaseDurationMs: ctx.engine.leaseDurationMs,
+      heartbeatIntervalMs: ctx.engine.heartbeatIntervalMs,
+    });
+    assert.equal(driftDiag.migrations.schemaCompatible, false);
+    assert.ok(driftDiag.migrations.checksumDrifts.includes('0004_v04_readiness_observability'));
 
     await db.close();
   });

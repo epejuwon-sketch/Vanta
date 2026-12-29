@@ -1,47 +1,233 @@
-import React, { useEffect, useState } from 'react';
-import { Lock, FolderSearch, Unplug } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Database,
+  FolderSearch,
+  Lock,
+  Power,
+  ShieldAlert,
+  Sparkles,
+  Unplug,
+  X,
+} from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
 import { apiRequest, formatDateTime } from '../lib/api';
-import type { IntegrationRecord } from '../../shared/types';
+import type { AIProviderStatus, DatabaseDiagnostics, IntegrationRecord } from '../../shared/types';
+
+type FilterKey =
+  | 'all'
+  | 'healthy'
+  | 'unhealthy'
+  | 'awaiting_configuration'
+  | 'awaiting_authorisation'
+  | 'disabled'
+  | 'unverified';
+
+interface IntegrationDiagnosticsPayload {
+  integration: IntegrationRecord;
+  registry: {
+    authMode: string;
+    requiresAdultAccount: boolean;
+    reconnectGuidance: string;
+    truthfulCapabilityNote: string;
+    verifiedReadOnlyProbeAvailable: boolean;
+  } | null;
+  envPresence: {
+    required: string[];
+    present: string[];
+    missing: string[];
+    allEnvPresent: boolean;
+  };
+  probeHistory: Array<{
+    id: string;
+    status: string;
+    http_status: number | null;
+    latency_ms: number;
+    error_summary: string | null;
+    checked_at: string;
+  }>;
+  recentAuditEvents: Array<{
+    id: string;
+    action: string;
+    outcome: string;
+    actor_id: string;
+    created_at: string;
+  }>;
+}
+
+const FILTERS: Array<{ key: FilterKey; label: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'healthy', label: 'Healthy' },
+  { key: 'unhealthy', label: 'Unhealthy' },
+  { key: 'awaiting_configuration', label: 'Awaiting configuration' },
+  { key: 'awaiting_authorisation', label: 'Awaiting authorisation' },
+  { key: 'disabled', label: 'Disabled' },
+  { key: 'unverified', label: 'Unverified' },
+];
+
+function matchesFilter(intg: IntegrationRecord, filter: FilterKey): boolean {
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'healthy':
+      return !intg.disabled && intg.healthStatus === 'healthy';
+    case 'unhealthy':
+      return !intg.disabled && (intg.healthStatus === 'degraded' || intg.healthStatus === 'unavailable' || intg.connectionStatus === 'error');
+    case 'awaiting_configuration':
+      return !intg.disabled && (!intg.credentialConfigured && intg.capabilityStatus === 'awaiting_configuration');
+    case 'awaiting_authorisation':
+      return !intg.disabled && (intg.authStatus === 'expired' || intg.authStatus === 'unauthenticated' || (intg.requiresOAuth && !intg.hasStoredSecret));
+    case 'disabled':
+      return Boolean(intg.disabled);
+    case 'unverified':
+      return !intg.disabled && !intg.verified;
+  }
+}
 
 export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }) => {
   const [integrations, setIntegrations] = useState<IntegrationRecord[]>([]);
+  const [providers, setProviders] = useState<AIProviderStatus[]>([]);
+  const [dbDiag, setDbDiag] = useState<DatabaseDiagnostics | null>(null);
+  const [filter, setFilter] = useState<FilterKey>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [diag, setDiag] = useState<IntegrationDiagnosticsPayload | null>(null);
   const [tokenValue, setTokenValue] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [repoInfo, setRepoInfo] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const load = async () => {
-    const res = await apiRequest<{ integrations: IntegrationRecord[] }>('/integrations');
-    setIntegrations(res.integrations);
+    setErrorMsg(null);
+    const intgRes = await apiRequest<{ integrations: IntegrationRecord[] }>('/integrations');
+    setIntegrations(intgRes.integrations);
+    try {
+      const settingsRes = await apiRequest<{ providers: AIProviderStatus[] }>('/settings');
+      setProviders(settingsRes.providers);
+    } catch {
+      // Viewer may still load integrations cleanly
+    }
+    try {
+      const dRes = await apiRequest<{ diagnostics: DatabaseDiagnostics }>('/diagnostics/database');
+      setDbDiag(dRes.diagnostics);
+    } catch {
+      setDbDiag(null);
+    }
   };
 
   useEffect(() => {
     void load();
   }, []);
 
+  const filtered = useMemo(
+    () => integrations.filter((i) => matchesFilter(i, filter)),
+    [integrations, filter],
+  );
+
   const handleStore = async (id: string) => {
     setNotice(null);
-    await apiRequest(`/integrations/${id}/connect`, {
-      method: 'POST',
-      body: JSON.stringify({ credentials: { token: tokenValue }, permissions: ['read'] }),
-    });
-    setTokenValue('');
-    setSelectedId(null);
-    setNotice(`Credentials encrypted with AES-256-GCM and saved for ${id}. External health verification remains required before write access.`);
-    await load();
+    setErrorMsg(null);
+    try {
+      await apiRequest(`/integrations/${id}/connect`, {
+        method: 'POST',
+        body: JSON.stringify({ credentials: { token: tokenValue }, permissions: ['read'] }),
+      });
+      setTokenValue('');
+      setSelectedId(null);
+      setNotice(`Credentials encrypted with AES-256-GCM keyring for ${id}. Run a read-only probe to verify connectivity.`);
+      await load();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
   };
 
   const handleDisconnect = async (id: string) => {
-    await apiRequest(`/integrations/${id}/disconnect`, { method: 'POST' });
-    setNotice(`Disconnected ${id} and wiped stored credentials from vault.`);
-    await load();
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      await apiRequest(`/integrations/${id}/disconnect`, { method: 'POST' });
+      setNotice(`Disconnected ${id} and wiped stored credentials from vault.`);
+      if (diag?.integration.id === id) setDiag(null);
+      await load();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleToggle = async (intg: IntegrationRecord) => {
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      await apiRequest(`/integrations/${intg.id}/toggle`, {
+        method: 'POST',
+        body: JSON.stringify({ disabled: !intg.disabled }),
+      });
+      setNotice(`${intg.name} ${intg.disabled ? 'enabled' : 'disabled'}.`);
+      await load();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const openDiagnostics = async (id: string) => {
+    setErrorMsg(null);
+    try {
+      const res = await apiRequest<IntegrationDiagnosticsPayload>(`/integrations/${id}/diagnostics`);
+      setDiag(res);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const runDueProbes = async () => {
+    setBusyAction('probes');
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await apiRequest<{ outcomes: Array<{ integrationId: string; status: string }> }>(
+        '/integrations/probes/run',
+        { method: 'POST' },
+      );
+      setNotice(
+        res.outcomes.length === 0
+          ? 'No stored credentials due for probing.'
+          : `Health probes completed: ${res.outcomes.map((o) => `${o.integrationId}=${o.status}`).join(', ')}.`,
+      );
+      await load();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const verifyAiProvider = async (id: string) => {
+    setBusyAction(`verify-${id}`);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await apiRequest<{
+        verification: { provider: string; status: string; failureCategory: string | null; error: string | null; latencyMs: number };
+      }>(`/ai/providers/${id}/verify`, {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'metadata_health_check' }),
+      });
+      const v = res.verification;
+      setNotice(
+        `${v.provider} verification: ${v.status}${v.latencyMs ? ` (${v.latencyMs}ms)` : ''}${v.error ? ` — ${v.error}` : ''}`,
+      );
+      await load();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const runLocalInspect = async () => {
-    const res = await apiRequest<{ inspection: { fileCountSample: number; hasPackageJson: boolean; hasPostgresMigration: boolean; checkedAt: string } }>(
-      '/integrations/github/local-inspect',
-    );
+    const res = await apiRequest<{
+      inspection: { fileCountSample: number; hasPackageJson: boolean; hasPostgresMigration: boolean; checkedAt: string };
+    }>('/integrations/github/local-inspect');
     setRepoInfo(
       `Verified local repo (${res.inspection.checkedAt}): ${res.inspection.fileCountSample} project files · package.json=${res.inspection.hasPackageJson} · postgresMigration=${res.inspection.hasPostgresMigration}`,
     );
@@ -50,15 +236,30 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
 
   return (
     <div className="space-y-6">
-      <header>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Integrations Registry</h1>
-        <p className="text-sm text-slate-500">
-          Honest capability descriptors with AES-256-GCM encrypted vault storage. No fabricated connections.
-        </p>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Integrations & Readiness</h1>
+          <p className="text-sm text-slate-500">
+            Truthful configuration, connection, health, and verification states. Zero secrets exposed.
+          </p>
+        </div>
+        {canManage && (
+          <button
+            type="button"
+            disabled={busyAction === 'probes'}
+            onClick={() => void runDueProbes()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+          >
+            <Activity className="h-3.5 w-3.5" /> {busyAction === 'probes' ? 'Probing...' : 'Run Health Probes'}
+          </button>
+        )}
       </header>
 
       {notice && (
         <div className="rounded-xl border border-sky-200 bg-sky-50/90 px-4 py-2.5 text-xs text-sky-900">{notice}</div>
+      )}
+      {errorMsg && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs text-rose-800">{errorMsg}</div>
       )}
       {repoInfo && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 text-xs text-emerald-900 font-mono-tech">
@@ -66,42 +267,183 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
         </div>
       )}
 
+      {/* AI Provider Readiness Panel */}
+      {providers.length > 0 && (
+        <section className="glass-panel rounded-2xl p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-sky-600" />
+            <h2 className="text-sm font-semibold text-slate-900">AI Provider Readiness</h2>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+            {providers.map((p) => (
+              <div key={p.id} className="rounded-xl border border-slate-200/70 bg-white/70 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900">{p.label}</span>
+                  <StatusBadge status={p.capabilityStatus} />
+                </div>
+                <div className="flex flex-wrap gap-1 text-[10px]">
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                    Configured: {p.configured ? 'yes' : 'no'}
+                  </span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                    Verified: {p.verified ? 'yes' : 'no'}
+                  </span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                    Health: {p.healthStatus}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500">Model: {p.selectedModel}</p>
+                {p.lastFailureCategory && (
+                  <p className="text-[10px] text-amber-700">Last failure: {p.lastFailureCategory}</p>
+                )}
+                {p.nextRecommendedAction && (
+                  <p className="text-[10px] text-slate-500">{p.nextRecommendedAction}</p>
+                )}
+                {canManage && p.id === 'gemini' && (
+                  <button
+                    type="button"
+                    disabled={busyAction === 'verify-gemini'}
+                    onClick={() => void verifyAiProvider('gemini')}
+                    className="mt-1 inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+                  >
+                    {busyAction === 'verify-gemini' ? 'Checking...' : 'Verify Gemini'}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Database Readiness Panel */}
+      {dbDiag && (
+        <section className="glass-panel rounded-2xl p-5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-sky-600" />
+              <h2 className="text-sm font-semibold text-slate-900">Database Diagnostics</h2>
+            </div>
+            <StatusBadge status={dbDiag.healthy ? 'healthy' : 'unavailable'} />
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2.5">
+              <p className="text-[10px] text-slate-400 uppercase">Engine</p>
+              <p className="font-medium text-slate-800">{dbDiag.dialect.toUpperCase()} · {dbDiag.latencyMs ?? '—'} ms</p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2.5">
+              <p className="text-[10px] text-slate-400 uppercase">Migrations</p>
+              <p className="font-medium text-slate-800">
+                {dbDiag.migrations.applied.length}/{dbDiag.migrations.expected.length} applied
+                {dbDiag.migrations.checksumDrifts.length > 0 ? ' (DRIFT!)' : ''}
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2.5">
+              <p className="text-[10px] text-slate-400 uppercase">Pool (total/idle/wait)</p>
+              <p className="font-medium text-slate-800">
+                {dbDiag.pool.total}/{dbDiag.pool.idle}/{dbDiag.pool.waiting}
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2.5">
+              <p className="text-[10px] text-slate-400 uppercase">Backups</p>
+              <p className="font-medium text-slate-800">{dbDiag.backup.configured ? dbDiag.backup.provider : 'Not configured'}</p>
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-500">{dbDiag.backup.note}</p>
+        </section>
+      )}
+
+      {/* Filter Bar */}
+      <div className="flex flex-wrap gap-2">
+        {FILTERS.map((f) => (
+          <button
+            key={f.key}
+            type="button"
+            onClick={() => setFilter(f.key)}
+            className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
+              filter === f.key
+                ? 'bg-sky-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white/75 text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Integration Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {integrations.map((intg) => (
-          <article key={intg.id} className="glass-panel rounded-2xl p-5 space-y-3">
+        {filtered.length === 0 && (
+          <p className="col-span-full rounded-2xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-500">
+            No integrations match the selected filter.
+          </p>
+        )}
+        {filtered.map((intg) => (
+          <article key={intg.id} className={`glass-panel rounded-2xl p-5 space-y-3 ${intg.disabled ? 'opacity-70' : ''}`}>
             <div className="flex items-start justify-between gap-2">
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">{intg.category}</p>
                 <h2 className="text-base font-semibold text-slate-900">{intg.name}</h2>
               </div>
-              <StatusBadge status={intg.capabilityStatus} />
+              <StatusBadge status={intg.disabled ? 'unavailable' : intg.capabilityStatus} label={intg.disabled ? 'Disabled' : undefined} />
             </div>
             <p className="text-xs text-slate-600">{intg.description}</p>
             <div className="flex flex-wrap gap-1.5">
+              <StatusBadge
+                status={intg.credentialConfigured ? 'partially_operational' : 'awaiting_configuration'}
+                label={`Config: ${intg.credentialConfigured ? 'present' : 'missing'}`}
+              />
               <StatusBadge status={intg.connectionStatus} label={`Conn: ${intg.connectionStatus}`} />
-              <StatusBadge status={intg.authStatus} label={`Auth: ${intg.authStatus.replace(/_/g, ' ')}`} />
               <StatusBadge status={intg.healthStatus} label={`Health: ${intg.healthStatus}`} />
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                Scope: {intg.permissionLevel ?? 'none'}
+              </span>
+              {intg.requiresAdultAccount && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-medium text-amber-800">
+                  <ShieldAlert className="h-3 w-3" /> Adult account req.
+                </span>
+              )}
             </div>
-            <p className="text-[11px] text-slate-500">
-              <strong className="text-slate-700">Supported:</strong> {intg.supportedActions.join(', ')}
-            </p>
-            {intg.unsupportedNotes && (
-              <p className="rounded-lg bg-amber-50/75 border border-amber-200/60 px-2.5 py-1.5 text-[11px] text-amber-800">
-                {intg.unsupportedNotes}
+
+            <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-600">
+              <div>
+                <span className="text-slate-400">Last verified:</span>{' '}
+                {intg.lastVerifiedAt ? formatDateTime(intg.lastVerifiedAt) : 'Never'}
+              </div>
+              <div>
+                <span className="text-slate-400">Last success:</span>{' '}
+                {intg.lastSuccessAt ? formatDateTime(intg.lastSuccessAt) : 'Never'}
+              </div>
+              <div>
+                <span className="text-slate-400">Last probe latency:</span>{' '}
+                {intg.lastProbeLatencyMs !== null && intg.lastProbeLatencyMs !== undefined ? `${intg.lastProbeLatencyMs} ms` : '—'}
+              </div>
+              <div>
+                <span className="text-slate-400">Last failure:</span>{' '}
+                {intg.lastFailureCategory ?? 'None'}
+              </div>
+            </div>
+
+            {intg.nextRecommendedAction && (
+              <p className="rounded-lg bg-sky-50/70 border border-sky-200/60 px-2.5 py-1.5 text-[11px] text-sky-900">
+                <strong className="font-semibold">Next action:</strong> {intg.nextRecommendedAction}
               </p>
-            )}
-            {intg.lastSuccessAt && (
-              <p className="text-[11px] text-emerald-700">Last verified op: {formatDateTime(intg.lastSuccessAt)}</p>
             )}
 
             <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void openDiagnostics(intg.id)}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Activity className="h-3.5 w-3.5" /> Diagnostics
+              </button>
               {intg.id === 'github' && (
                 <button
                   type="button"
                   onClick={() => void runLocalInspect()}
                   className="inline-flex items-center gap-1 rounded-xl border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100"
                 >
-                  <FolderSearch className="h-3.5 w-3.5" /> Run Local Repo Check
+                  <FolderSearch className="h-3.5 w-3.5" /> Local Repo Check
                 </button>
               )}
               {canManage && intg.id !== 'browser_automation' && (
@@ -112,6 +454,13 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
                     className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <Lock className="h-3.5 w-3.5" /> {intg.hasStoredSecret ? 'Update Secret' : 'Add Secret'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggle(intg)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Power className="h-3.5 w-3.5" /> {intg.disabled ? 'Enable' : 'Disable'}
                   </button>
                   {intg.hasStoredSecret && (
                     <button
@@ -132,7 +481,7 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
                   type="password"
                   value={tokenValue}
                   onChange={(e) => setTokenValue(e.target.value)}
-                  placeholder="Enter API token (stored encrypted)"
+                  placeholder="Enter read-only token (stored encrypted)"
                   className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
                 />
                 <button
@@ -148,6 +497,75 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
           </article>
         ))}
       </div>
+
+      {/* Detailed Diagnostics Drawer/Modal (never displays tokens or secrets) */}
+      {diag && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-sm">
+          <div className="glass-panel w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-2xl bg-white/95 p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Integration Diagnostics</p>
+                <h3 className="text-lg font-semibold text-slate-900">{diag.integration.name}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiag(null)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                aria-label="Close diagnostics"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {diag.registry && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs space-y-1">
+                <p><strong>Auth mode:</strong> {diag.registry.authMode}</p>
+                <p><strong>Capabilities:</strong> {diag.registry.truthfulCapabilityNote}</p>
+                <p><strong>Reconnect guidance:</strong> {diag.registry.reconnectGuidance}</p>
+                {diag.envPresence.required.length > 0 && (
+                  <p>
+                    <strong>Env vars:</strong>{' '}
+                    {diag.envPresence.required.map((name) => `${name} (${diag.envPresence.present.includes(name) ? 'set' : 'unset'})`).join(', ')}
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div>
+              <h4 className="text-xs font-semibold text-slate-800 mb-2">Recent Health Probes</h4>
+              {diag.probeHistory.length === 0 ? (
+                <p className="text-xs text-slate-500">No health probes recorded yet.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {diag.probeHistory.map((p) => (
+                    <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/70 px-3 py-1.5 text-[11px]">
+                      <span className="font-medium text-slate-800">{p.status} (HTTP {p.http_status ?? '—'}) · {p.latency_ms}ms</span>
+                      <span className="text-slate-400">{formatDateTime(p.checked_at)}</span>
+                      {p.error_summary && <p className="w-full text-amber-800">{p.error_summary}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <h4 className="text-xs font-semibold text-slate-800 mb-2">Recent Audit Events</h4>
+              {diag.recentAuditEvents.length === 0 ? (
+                <p className="text-xs text-slate-500">No integration audit events recorded yet.</p>
+              ) : (
+                <div className="space-y-1">
+                  {diag.recentAuditEvents.map((e) => (
+                    <div key={e.id} className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-1.5 text-[11px]">
+                      <span className="text-slate-800">{e.action} · <strong>{e.outcome}</strong></span>
+                      <span className="text-slate-400">{formatDateTime(e.created_at)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -6,6 +6,8 @@ import { Keyring } from '../crypto/keyring.js';
 import { recordAuditEvent } from '../audit.js';
 import type { CapabilityStatus, IntegrationRecord } from '../../shared/types.js';
 
+import { getProviderRegistryEntry, checkProviderEnvPresence } from './providerRegistry.js';
+
 export interface RotationReport {
   lockAcquired: boolean;
   activeKeyId: string;
@@ -32,6 +34,12 @@ interface IntegrationRow {
   encrypted_credentials: string | null;
   key_version: string | null;
   token_expires_at: unknown;
+  last_probe_at?: unknown;
+  next_probe_at?: unknown;
+  last_probe_latency_ms?: unknown;
+  last_verified_at?: unknown;
+  last_failure_category?: string | null;
+  disabled?: unknown;
   last_success_at: unknown;
   last_error: string | null;
   updated_at: unknown;
@@ -52,6 +60,38 @@ export class IntegrationsVault {
   }
 
   private mapIntegration(r: IntegrationRow): IntegrationRecord {
+    const entry = getProviderRegistryEntry(r.id);
+    const envCheck = checkProviderEnvPresence(r.id);
+    const hasSecret = Boolean(r.encrypted_credentials);
+    const disabled = this.db.fromBool(r.disabled);
+    const lastVerifiedAt = this.db.toIso(r.last_verified_at);
+    const lastSuccessAt = this.db.toIso(r.last_success_at);
+    const grantedPermissions = parseJsonField<string[]>(r.granted_permissions_json, []);
+    const credentialConfigured = hasSecret || envCheck.allEnvPresent;
+    const verified = Boolean(lastVerifiedAt && r.health_status === 'healthy' && r.auth_status === 'authenticated');
+
+    const permissionLevel: IntegrationRecord['permissionLevel'] =
+      grantedPermissions.length === 0 ? 'none' : 'read_only';
+
+    let nextRecommendedAction = entry?.reconnectGuidance ?? 'Configure credentials in server environment or encrypted vault.';
+    if (disabled) {
+      nextRecommendedAction = 'Integration is disabled by operator. Re-enable to resume checks.';
+    } else if (r.id === 'browser_automation') {
+      nextRecommendedAction = 'Planned only — no isolated browser worker runtime attached.';
+    } else if (r.auth_status === 'expired') {
+      nextRecommendedAction = 'Stored token expired or was rejected. Re-authorise or refresh token.';
+    } else if (!credentialConfigured && r.id !== 'github') {
+      nextRecommendedAction = envCheck.missing.length > 0
+        ? `Set required env var(s): ${envCheck.missing.join(', ')}.`
+        : entry?.reconnectGuidance ?? 'Store a scoped read-only credential in the encrypted vault.';
+    } else if (credentialConfigured && !verified) {
+      nextRecommendedAction = entry?.verifiedReadOnlyProbeAvailable
+        ? 'Credentials present but unverified. Run a read-only Health Probe to verify.'
+        : 'Credentials present. Awaiting verified read-only health check endpoint.';
+    } else if (verified) {
+      nextRecommendedAction = 'Healthy and verified (read-only). Monitor probe history.';
+    }
+
     return {
       id: r.id,
       name: r.name,
@@ -63,12 +103,26 @@ export class IntegrationsVault {
       healthStatus: r.health_status,
       supportedActions: parseJsonField<string[]>(r.supported_actions_json, []),
       unsupportedNotes: r.unsupported_notes,
-      grantedPermissions: parseJsonField<string[]>(r.granted_permissions_json, []),
+      grantedPermissions,
       requiresOAuth: this.db.fromBool(r.requires_oauth),
-      lastSuccessAt: this.db.toIso(r.last_success_at),
+      lastSuccessAt,
       lastError: r.last_error,
-      hasStoredSecret: Boolean(r.encrypted_credentials),
+      hasStoredSecret: hasSecret,
       updatedAt: this.db.toIso(r.updated_at) ?? nowIso(),
+      credentialConfigured,
+      verified,
+      disabled,
+      lastProbeAt: this.db.toIso(r.last_probe_at),
+      nextProbeAt: this.db.toIso(r.next_probe_at),
+      lastProbeLatencyMs:
+        r.last_probe_latency_ms === null || r.last_probe_latency_ms === undefined
+          ? null
+          : this.db.toNum(r.last_probe_latency_ms),
+      lastVerifiedAt,
+      lastFailureCategory: r.last_failure_category ?? null,
+      permissionLevel,
+      requiresAdultAccount: entry?.requiresAdultAccount ?? false,
+      nextRecommendedAction,
     };
   }
 
@@ -180,12 +234,65 @@ export class IntegrationsVault {
     return (await this.get(id))!;
   }
 
+  public async setDisabled(id: string, disabled: boolean, actorId: string): Promise<IntegrationRecord> {
+    const existing = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
+    if (!existing) throw new Error('Integration not found.');
+    await this.db.execute(
+      `UPDATE integrations SET disabled = ?, updated_at = ? WHERE id = ?`,
+      [this.db.toBool(disabled), nowIso(), id],
+    );
+    await recordAuditEvent(this.db, {
+      actorId,
+      actorType: 'user',
+      action: disabled ? 'integration.disable' : 'integration.enable',
+      resourceType: 'integration',
+      resourceId: id,
+      outcome: 'success',
+    });
+    return (await this.get(id))!;
+  }
+
+  public async getDiagnostics(id: string): Promise<{
+    integration: IntegrationRecord;
+    registry: ReturnType<typeof getProviderRegistryEntry>;
+    envPresence: ReturnType<typeof checkProviderEnvPresence>;
+    probeHistory: unknown[];
+    recentAuditEvents: unknown[];
+  } | null> {
+    const integration = await this.get(id);
+    if (!integration) return null;
+    const probeHistory = await this.db.query(
+      `SELECT id, integration_id, status, http_status, latency_ms, error_summary, checked_at
+       FROM health_probe_history
+       WHERE integration_id = ?
+       ORDER BY checked_at DESC
+       LIMIT 20`,
+      [id],
+    );
+    const recentAuditEvents = await this.db.query(
+      `SELECT id, actor_id, actor_type, action, outcome, metadata_json, created_at
+       FROM audit_events
+       WHERE resource_id = ? AND resource_type = 'integration'
+       ORDER BY created_at DESC
+       LIMIT 20`,
+      [id],
+    );
+    return {
+      integration,
+      registry: getProviderRegistryEntry(id),
+      envPresence: checkProviderEnvPresence(id),
+      probeHistory,
+      recentAuditEvents,
+    };
+  }
+
   public async markExpired(id: string, reason: string): Promise<void> {
     await this.db.execute(
       `UPDATE integrations
        SET auth_status = 'expired',
            connection_status = 'error',
            health_status = 'degraded',
+           last_failure_category = 'expired',
            last_error = ?,
            updated_at = ?
        WHERE id = ?`,

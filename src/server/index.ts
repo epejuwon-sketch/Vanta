@@ -12,7 +12,8 @@ async function main() {
 
   const { app, ctx } = createVantaApp(config, db, { startWorker: false });
 
-  // Run startup lease recovery BEFORE launching worker ticks!
+  // Run startup lease recovery and hydrate AI verification state BEFORE launching worker ticks!
+  await ctx.aiRouter.hydrateVerificationState();
   const recovery = await ctx.engine.recoverExpiredLeases();
   logEvent('info', 'autonomy.startup_recovery', { ...recovery, workerId: ctx.engine.workerId });
 
