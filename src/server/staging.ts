@@ -224,12 +224,21 @@ export function buildStartupReadinessReport(input: {
     requiredForStaging: true,
   });
 
+  const restoreDrillAt = process.env.VANTA_LAST_RESTORE_DRILL_AT?.trim() || null;
   checks.push({
     id: 'database_backup',
-    label: 'Database Backup Configuration',
+    label: 'Database Backup & Restore Drill',
     category: 'database',
-    state: dbDiagnostics.backup.configured ? 'configured_unverified' : 'missing_configuration',
-    detail: dbDiagnostics.backup.note,
+    state: !dbDiagnostics.backup.configured
+      ? 'missing_configuration'
+      : restoreDrillAt
+        ? 'verified'
+        : 'configured_unverified',
+    detail: !dbDiagnostics.backup.configured
+      ? dbDiagnostics.backup.note
+      : restoreDrillAt
+        ? `Backup metadata declared and restore drill recorded (${restoreDrillAt}).`
+        : 'Backup metadata declared, but no restore drill evidence recorded (VANTA_LAST_RESTORE_DRILL_AT unset).',
     requiredForStaging: true,
   });
 
@@ -298,7 +307,7 @@ export function buildStartupReadinessReport(input: {
 
   const stagingReady = checks
     .filter((c) => c.requiredForStaging)
-    .every((c) => c.state === 'verified' || c.state === 'configured_unverified' && c.id === 'database_backup');
+    .every((c) => c.state === 'verified');
 
   return {
     environment,

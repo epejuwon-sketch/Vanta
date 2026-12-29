@@ -18,6 +18,7 @@
     "test": "node --no-warnings=ExperimentalWarning --import tsx --test tests/*.test.ts",
     "lint": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
     "audit:deps": "npm audit --audit-level=moderate",
+    "staging:check": "node --no-warnings=ExperimentalWarning --import tsx scripts/staging-check.ts",
     "smoke:gemini": "node --no-warnings=ExperimentalWarning --import tsx scripts/smoke-gemini.ts",
     "smoke:caravan": "node --no-warnings=ExperimentalWarning --import tsx scripts/smoke-caravan.ts"
   },
