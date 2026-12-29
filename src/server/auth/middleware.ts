@@ -99,7 +99,7 @@ export function extractToken(c: Parameters<MiddlewareHandler>[0]): string | null
 export function requireAuth(authService: AuthService): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = extractToken(c);
-    const user = authService.getUserBySessionToken(token);
+    const user = await authService.getUserBySessionToken(token);
     if (!user || !token) {
       return c.json({ error: 'Authentication required.' }, 401);
     }

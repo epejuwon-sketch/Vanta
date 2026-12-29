@@ -421,6 +421,20 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    id: '0003_durable_task_leasing',
+    sql: `
+      ALTER TABLE tasks ADD COLUMN lease_owner TEXT;
+      ALTER TABLE tasks ADD COLUMN lease_expires_at TEXT;
+      ALTER TABLE tasks ADD COLUMN lease_token TEXT;
+      ALTER TABLE tasks ADD COLUMN fence_version INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE tasks ADD COLUMN last_heartbeat_at TEXT;
+      ALTER TABLE tasks ADD COLUMN failure_class TEXT;
+      ALTER TABLE tasks ADD COLUMN dead_lettered_at TEXT;
+      ALTER TABLE tasks ADD COLUMN external_effect_state TEXT NOT NULL DEFAULT 'none';
+      CREATE INDEX IF NOT EXISTS idx_tasks_expired_lease ON tasks(status, lease_expires_at);
+    `,
+  },
 ];
 
 export function runMigrations(db: DatabaseSync): void {

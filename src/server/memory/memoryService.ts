@@ -1,5 +1,5 @@
-import type { VantaDatabase } from '../db/database.js';
-import { nowIso, uid } from '../db/database.js';
+import type { DatabaseAdapter } from '../db/types.js';
+import { nowIso, parseJsonField, uid } from '../db/types.js';
 import { detectSensitiveSecret } from '../crypto.js';
 import { inspectUntrustedText } from '../policy/promptGuard.js';
 import { recordAuditEvent } from '../audit.js';
@@ -13,47 +13,67 @@ interface MemoryRow {
   content: string;
   statement_type: StatementClassification;
   source: string;
-  confidence: number;
+  confidence: unknown;
   verification_status: MemoryVerificationStatus;
   permissions: string;
-  review_at: string | null;
-  expires_at: string | null;
-  tags_json: string;
+  review_at: unknown;
+  expires_at: unknown;
+  tags_json: unknown;
   created_by: string;
-  created_at: string;
-  updated_at: string;
-}
-
-function mapRow(r: MemoryRow): MemoryRecord {
-  return {
-    id: r.id,
-    workspaceId: r.workspace_id,
-    category: r.category,
-    title: r.title,
-    content: r.content,
-    statementType: r.statement_type,
-    source: r.source,
-    confidence: r.confidence,
-    verificationStatus: r.verification_status,
-    permissions: r.permissions,
-    reviewAt: r.review_at,
-    expiresAt: r.expires_at,
-    tags: JSON.parse(r.tags_json || '[]') as string[],
-    createdBy: r.created_by,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-  };
+  created_at: unknown;
+  updated_at: unknown;
 }
 
 export class MemoryService {
-  constructor(private readonly db: VantaDatabase) {}
+  constructor(private readonly db: DatabaseAdapter) {}
 
-  public list(params?: { category?: MemoryCategory; query?: string; limit?: number }): MemoryRecord[] {
+  private mapRow(r: MemoryRow): MemoryRecord {
+    return {
+      id: r.id,
+      workspaceId: r.workspace_id,
+      category: r.category,
+      title: r.title,
+      content: r.content,
+      statementType: r.statement_type,
+      source: r.source,
+      confidence: this.db.toNum(r.confidence),
+      verificationStatus: r.verification_status,
+      permissions: r.permissions,
+      reviewAt: this.db.toIso(r.review_at),
+      expiresAt: this.db.toIso(r.expires_at),
+      tags: parseJsonField<string[]>(r.tags_json, []),
+      createdBy: r.created_by,
+      createdAt: this.db.toIso(r.created_at) ?? nowIso(),
+      updatedAt: this.db.toIso(r.updated_at) ?? nowIso(),
+    };
+  }
+
+  public async list(params?: { category?: MemoryCategory; query?: string; limit?: number }): Promise<MemoryRecord[]> {
     const limit = Math.min(200, Math.max(1, params?.limit ?? 100));
     const q = params?.query?.trim();
 
     if (q) {
-      // Safe FTS5 query tokenization (strip special operators to prevent FTS syntax errors)
+      if (this.db.dialect === 'postgres') {
+        const rows = params?.category
+          ? await this.db.query<MemoryRow>(
+              `SELECT * FROM memory_records
+               WHERE category = ?
+                 AND to_tsvector('english', coalesce(title, '') || ' ' || coalesce(content, '') || ' ' || coalesce(source, ''))
+                     @@ plainto_tsquery('english', ?)
+               ORDER BY updated_at DESC LIMIT ?`,
+              [params.category, q, limit],
+            )
+          : await this.db.query<MemoryRow>(
+              `SELECT * FROM memory_records
+               WHERE to_tsvector('english', coalesce(title, '') || ' ' || coalesce(content, '') || ' ' || coalesce(source, ''))
+                     @@ plainto_tsquery('english', ?)
+               ORDER BY updated_at DESC LIMIT ?`,
+              [q, limit],
+            );
+        return rows.map((r) => this.mapRow(r));
+      }
+
+      // SQLite FTS5
       const safeTokens = q
         .replace(/[^\p{L}\p{N}\s]/gu, ' ')
         .split(/\s+/)
@@ -64,43 +84,51 @@ export class MemoryService {
         const matchExpr = safeTokens.join(' OR ');
         try {
           const rows = params?.category
-            ? this.db.raw.prepare(`
-                SELECT m.* FROM memory_fts f
-                JOIN memory_records m ON m.id = f.memory_id
-                WHERE memory_fts MATCH ? AND m.category = ?
-                ORDER BY rank LIMIT ?
-              `).all(matchExpr, params.category, limit)
-            : this.db.raw.prepare(`
-                SELECT m.* FROM memory_fts f
-                JOIN memory_records m ON m.id = f.memory_id
-                WHERE memory_fts MATCH ?
-                ORDER BY rank LIMIT ?
-              `).all(matchExpr, limit);
-          return (rows as unknown as MemoryRow[]).map(mapRow);
+            ? await this.db.query<MemoryRow>(
+                `SELECT m.* FROM memory_fts f
+                 JOIN memory_records m ON m.id = f.memory_id
+                 WHERE memory_fts MATCH ? AND m.category = ?
+                 ORDER BY rank LIMIT ?`,
+                [matchExpr, params.category, limit],
+              )
+            : await this.db.query<MemoryRow>(
+                `SELECT m.* FROM memory_fts f
+                 JOIN memory_records m ON m.id = f.memory_id
+                 WHERE memory_fts MATCH ?
+                 ORDER BY rank LIMIT ?`,
+                [matchExpr, limit],
+              );
+          return rows.map((r) => this.mapRow(r));
         } catch {
-          // Graceful LIKE fallback if FTS fails
           const like = `%${q}%`;
-          const rows = this.db.raw.prepare(`
-            SELECT * FROM memory_records
-            WHERE (title LIKE ? OR content LIKE ? OR source LIKE ?)
-            ${params?.category ? 'AND category = ?' : ''}
-            ORDER BY updated_at DESC LIMIT ?
-          `).all(...(params?.category ? [like, like, like, params.category, limit] : [like, like, like, limit]));
-          return (rows as unknown as MemoryRow[]).map(mapRow);
+          const rows = params?.category
+            ? await this.db.query<MemoryRow>(
+                `SELECT * FROM memory_records
+                 WHERE (title LIKE ? OR content LIKE ? OR source LIKE ?) AND category = ?
+                 ORDER BY updated_at DESC LIMIT ?`,
+                [like, like, like, params.category, limit],
+              )
+            : await this.db.query<MemoryRow>(
+                `SELECT * FROM memory_records
+                 WHERE (title LIKE ? OR content LIKE ? OR source LIKE ?)
+                 ORDER BY updated_at DESC LIMIT ?`,
+                [like, like, like, limit],
+              );
+          return rows.map((r) => this.mapRow(r));
         }
       }
     }
 
     const rows = params?.category
-      ? this.db.raw.prepare('SELECT * FROM memory_records WHERE category = ? ORDER BY updated_at DESC LIMIT ?').all(
-          params.category,
-          limit,
+      ? await this.db.query<MemoryRow>(
+          'SELECT * FROM memory_records WHERE category = ? ORDER BY updated_at DESC LIMIT ?',
+          [params.category, limit],
         )
-      : this.db.raw.prepare('SELECT * FROM memory_records ORDER BY updated_at DESC LIMIT ?').all(limit);
-    return (rows as unknown as MemoryRow[]).map(mapRow);
+      : await this.db.query<MemoryRow>('SELECT * FROM memory_records ORDER BY updated_at DESC LIMIT ?', [limit]);
+    return rows.map((r) => this.mapRow(r));
   }
 
-  public create(
+  public async create(
     input: {
       workspaceId?: string;
       category: MemoryCategory;
@@ -116,11 +144,10 @@ export class MemoryService {
       tags?: string[];
     },
     actorId: string,
-  ): MemoryRecord {
-    // Hard security block: sensitive credentials must NEVER be stored as ordinary AI memory
+  ): Promise<MemoryRecord> {
     const secretCheck = detectSensitiveSecret(`${input.title}\n${input.content}\n${input.source}`);
     if (secretCheck.found) {
-      recordAuditEvent(this.db, {
+      await recordAuditEvent(this.db, {
         actorId,
         actorType: 'user',
         action: 'memory.create',
@@ -133,7 +160,6 @@ export class MemoryService {
       );
     }
 
-    // Do not silently convert assumptions into verified facts
     const effectiveVerification: MemoryVerificationStatus =
       input.statementType === 'assumption' && input.verificationStatus === 'verified'
         ? 'assumption'
@@ -144,54 +170,59 @@ export class MemoryService {
     const tags = input.tags ?? [];
     const workspaceId = input.workspaceId ?? 'caravan';
 
-    this.db.transaction(() => {
-      this.db.raw.prepare(`
-        INSERT INTO memory_records (
-          id, workspace_id, category, title, content, statement_type, source,
-          confidence, verification_status, permissions, review_at, expires_at,
-          tags_json, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        id,
-        workspaceId,
-        input.category,
-        input.title.trim(),
-        input.content.trim(),
-        input.statementType,
-        input.source.trim(),
-        input.confidence,
-        effectiveVerification,
-        input.permissions,
-        input.reviewAt ?? null,
-        input.expiresAt ?? null,
-        JSON.stringify(tags),
-        actorId,
-        ts,
-        ts,
+    await this.db.transaction(async (tx) => {
+      await tx.execute(
+        `INSERT INTO memory_records (
+           id, workspace_id, category, title, content, statement_type, source,
+           confidence, verification_status, permissions, review_at, expires_at,
+           tags_json, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          workspaceId,
+          input.category,
+          input.title.trim(),
+          input.content.trim(),
+          input.statementType,
+          input.source.trim(),
+          input.confidence,
+          effectiveVerification,
+          input.permissions,
+          input.reviewAt ?? null,
+          input.expiresAt ?? null,
+          JSON.stringify(tags),
+          actorId,
+          ts,
+          ts,
+        ],
       );
-      this.db.raw.prepare(`
-        INSERT INTO memory_fts (memory_id, title, content, tags, source) VALUES (?, ?, ?, ?, ?)
-      `).run(id, input.title.trim(), input.content.trim(), tags.join(' '), input.source.trim());
+      if (tx.dialect === 'sqlite') {
+        await tx.execute(
+          'INSERT INTO memory_fts (memory_id, title, content, tags, source) VALUES (?, ?, ?, ?, ?)',
+          [id, input.title.trim(), input.content.trim(), tags.join(' '), input.source.trim()],
+        );
+      }
+      await recordAuditEvent(tx, {
+        actorId,
+        actorType: 'user',
+        action: 'memory.create',
+        resourceType: 'memory_record',
+        resourceId: id,
+        outcome: 'success',
+        metadata: { category: input.category, verificationStatus: effectiveVerification },
+      });
     });
 
-    recordAuditEvent(this.db, {
-      actorId,
-      actorType: 'user',
-      action: 'memory.create',
-      resourceType: 'memory_record',
-      resourceId: id,
-      outcome: 'success',
-      metadata: { category: input.category, verificationStatus: effectiveVerification },
-    });
-
-    const row = this.db.raw.prepare('SELECT * FROM memory_records WHERE id = ?').get(id) as unknown as MemoryRow;
-    return mapRow(row);
+    const row = await this.db.queryOne<MemoryRow>('SELECT * FROM memory_records WHERE id = ?', [id]);
+    return this.mapRow(row!);
   }
 
-  public update(id: string, patch: Partial<Parameters<MemoryService['create']>[0]>, actorId: string): MemoryRecord {
-    const existing = this.db.raw.prepare('SELECT * FROM memory_records WHERE id = ?').get(id) as
-      | MemoryRow
-      | undefined;
+  public async update(
+    id: string,
+    patch: Partial<Parameters<MemoryService['create']>[0]>,
+    actorId: string,
+  ): Promise<MemoryRecord> {
+    const existing = await this.db.queryOne<MemoryRow>('SELECT * FROM memory_records WHERE id = ?', [id]);
     if (!existing) throw new Error('Memory record not found.');
 
     const title = patch.title?.trim() ?? existing.title;
@@ -209,53 +240,56 @@ export class MemoryService {
       verificationStatus = 'assumption';
     }
 
-    const tags = patch.tags ?? (JSON.parse(existing.tags_json || '[]') as string[]);
+    const tags = patch.tags ?? parseJsonField<string[]>(existing.tags_json, []);
     const ts = nowIso();
 
-    this.db.transaction(() => {
-      this.db.raw.prepare(`
-        UPDATE memory_records
-        SET category = ?, title = ?, content = ?, statement_type = ?, source = ?,
-            confidence = ?, verification_status = ?, permissions = ?, review_at = ?,
-            expires_at = ?, tags_json = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        patch.category ?? existing.category,
-        title,
-        content,
-        statementType,
-        source,
-        patch.confidence ?? existing.confidence,
-        verificationStatus,
-        patch.permissions ?? existing.permissions,
-        patch.reviewAt !== undefined ? patch.reviewAt : existing.review_at,
-        patch.expiresAt !== undefined ? patch.expiresAt : existing.expires_at,
-        JSON.stringify(tags),
-        ts,
-        id,
+    await this.db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE memory_records
+         SET category = ?, title = ?, content = ?, statement_type = ?, source = ?,
+             confidence = ?, verification_status = ?, permissions = ?, review_at = ?,
+             expires_at = ?, tags_json = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          patch.category ?? existing.category,
+          title,
+          content,
+          statementType,
+          source,
+          patch.confidence ?? this.db.toNum(existing.confidence),
+          verificationStatus,
+          patch.permissions ?? existing.permissions,
+          patch.reviewAt !== undefined ? patch.reviewAt : this.db.toIso(existing.review_at),
+          patch.expiresAt !== undefined ? patch.expiresAt : this.db.toIso(existing.expires_at),
+          JSON.stringify(tags),
+          ts,
+          id,
+        ],
       );
-      this.db.raw.prepare('DELETE FROM memory_fts WHERE memory_id = ?').run(id);
-      this.db.raw.prepare(`
-        INSERT INTO memory_fts (memory_id, title, content, tags, source) VALUES (?, ?, ?, ?, ?)
-      `).run(id, title, content, tags.join(' '), source);
+      if (tx.dialect === 'sqlite') {
+        await tx.execute('DELETE FROM memory_fts WHERE memory_id = ?', [id]);
+        await tx.execute(
+          'INSERT INTO memory_fts (memory_id, title, content, tags, source) VALUES (?, ?, ?, ?, ?)',
+          [id, title, content, tags.join(' '), source],
+        );
+      }
+      await recordAuditEvent(tx, {
+        actorId,
+        actorType: 'user',
+        action: 'memory.update',
+        resourceType: 'memory_record',
+        resourceId: id,
+        outcome: 'success',
+      });
     });
 
-    recordAuditEvent(this.db, {
-      actorId,
-      actorType: 'user',
-      action: 'memory.update',
-      resourceType: 'memory_record',
-      resourceId: id,
-      outcome: 'success',
-    });
-
-    const row = this.db.raw.prepare('SELECT * FROM memory_records WHERE id = ?').get(id) as unknown as MemoryRow;
-    return mapRow(row);
+    const row = await this.db.queryOne<MemoryRow>('SELECT * FROM memory_records WHERE id = ?', [id]);
+    return this.mapRow(row!);
   }
 
-  public delete(id: string, actorId: string, canDelete: boolean): void {
+  public async delete(id: string, actorId: string, canDelete: boolean): Promise<void> {
     if (!canDelete) {
-      recordAuditEvent(this.db, {
+      await recordAuditEvent(this.db, {
         actorId,
         actorType: 'user',
         action: 'memory.delete',
@@ -266,39 +300,41 @@ export class MemoryService {
       });
       throw new Error('Only owners or adult authorizers can delete memory records.');
     }
-    const existing = this.db.raw.prepare('SELECT id FROM memory_records WHERE id = ?').get(id);
+    const existing = await this.db.queryOne<{ id: string }>('SELECT id FROM memory_records WHERE id = ?', [id]);
     if (!existing) throw new Error('Memory record not found.');
 
-    this.db.transaction(() => {
-      this.db.raw.prepare('DELETE FROM memory_records WHERE id = ?').run(id);
-      this.db.raw.prepare('DELETE FROM memory_fts WHERE memory_id = ?').run(id);
-    });
-
-    recordAuditEvent(this.db, {
-      actorId,
-      actorType: 'user',
-      action: 'memory.delete',
-      resourceType: 'memory_record',
-      resourceId: id,
-      outcome: 'success',
+    await this.db.transaction(async (tx) => {
+      await tx.execute('DELETE FROM memory_records WHERE id = ?', [id]);
+      if (tx.dialect === 'sqlite') {
+        await tx.execute('DELETE FROM memory_fts WHERE memory_id = ?', [id]);
+      }
+      await recordAuditEvent(tx, {
+        actorId,
+        actorType: 'user',
+        action: 'memory.delete',
+        resourceType: 'memory_record',
+        resourceId: id,
+        outcome: 'success',
+      });
     });
   }
 
-  public ingestUntrustedDocument(input: {
+  public async ingestUntrustedDocument(input: {
     title: string;
     sourceUrl?: string | null;
     content: string;
     actorId: string;
-  }): { id: string; injectionFlagged: boolean; reasons: string[] } {
+  }): Promise<{ id: string; injectionFlagged: boolean; reasons: string[] }> {
     const check = inspectUntrustedText(input.content);
     const id = uid();
-    this.db.raw.prepare(`
-      INSERT INTO knowledge_documents (
-        id, workspace_id, title, source_url, content, untrusted, injection_flagged, verification_status, created_at
-      ) VALUES (?, 'caravan', ?, ?, ?, 1, ?, 'unverified', ?)
-    `).run(id, input.title.trim(), input.sourceUrl ?? null, check.sanitizedText, check.flagged ? 1 : 0, nowIso());
+    await this.db.execute(
+      `INSERT INTO knowledge_documents (
+         id, workspace_id, title, source_url, content, untrusted, injection_flagged, verification_status, created_at
+       ) VALUES (?, 'caravan', ?, ?, ?, ?, ?, 'unverified', ?)`,
+      [id, input.title.trim(), input.sourceUrl ?? null, check.sanitizedText, this.db.toBool(true), this.db.toBool(check.flagged), nowIso()],
+    );
 
-    recordAuditEvent(this.db, {
+    await recordAuditEvent(this.db, {
       actorId: input.actorId,
       actorType: 'system',
       action: 'knowledge.ingest',

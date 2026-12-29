@@ -1,5 +1,5 @@
-import type { VantaDatabase } from '../db/database.js';
-import { nowIso, uid } from '../db/database.js';
+import type { DatabaseAdapter } from '../db/types.js';
+import { nowIso, uid } from '../db/types.js';
 import type { AIProviderId, AIProviderStatus } from '../../shared/types.js';
 import type { AIProviderAdapter, StructuredPlanResult } from './providerTypes.js';
 import { ExecutionPlanSchema } from './providerTypes.js';
@@ -32,7 +32,7 @@ export class AIRouter {
   private readonly healthState = new Map<AIProviderId, { status: 'healthy' | 'unavailable' | 'unknown'; lastError: string | null }>();
 
   constructor(
-    private readonly db: VantaDatabase,
+    private readonly db: DatabaseAdapter,
     config: AppConfig,
     customProviders?: AIProviderAdapter[],
   ) {
@@ -99,13 +99,14 @@ export class AIRouter {
     }
 
     const cap = options.dailyAiCostCapUsd;
-    const todayPrefix = nowIso().slice(0, 10);
-    const dailySpendRow = this.db.raw.prepare(`
-      SELECT COALESCE(SUM(estimated_cost_usd), 0) AS spend
-      FROM usage_records
-      WHERE created_at LIKE ?
-    `).get(`${todayPrefix}%`) as { spend: number };
-    const overCostCap = typeof cap === 'number' && cap >= 0 && dailySpendRow.spend >= cap;
+    const dayStart = `${nowIso().slice(0, 10)}T00:00:00.000Z`;
+    const dailySpendRow = await this.db.queryOne<{ spend: unknown }>(
+      `SELECT COALESCE(SUM(estimated_cost_usd), 0) AS spend
+       FROM usage_records
+       WHERE created_at >= ?`,
+      [dayStart],
+    );
+    const overCostCap = typeof cap === 'number' && cap >= 0 && this.db.toNum(dailySpendRow?.spend) >= cap;
 
     const errors: string[] = [];
     for (let i = 0; i < order.length; i++) {
@@ -142,14 +143,13 @@ export class AIRouter {
           },
         });
 
-        // Parse & strictly validate structured JSON output
         const parsedJson = extractJsonObject(res.rawText);
         const validated = ExecutionPlanSchema.safeParse(parsedJson);
         if (!validated.success) {
           throw new Error(`Invalid structured model output: ${validated.error.issues[0]?.message ?? 'schema mismatch'}`);
         }
 
-        this.recordUsage({
+        await this.recordUsage({
           provider: res.provider,
           model: res.model,
           inputTokens: res.inputTokens,
@@ -180,7 +180,7 @@ export class AIRouter {
         const message = redactSecrets((err as Error).message || 'Provider error');
         errors.push(`${providerId}: ${message}`);
         this.healthState.set(providerId, { status: 'unavailable', lastError: message });
-        this.recordUsage({
+        await this.recordUsage({
           provider: providerId,
           model,
           inputTokens: 0,
@@ -196,7 +196,7 @@ export class AIRouter {
     throw new Error(`All AI providers failed: ${errors.join(' | ')}`);
   }
 
-  private recordUsage(entry: {
+  private async recordUsage(entry: {
     provider: string;
     model: string;
     inputTokens: number;
@@ -205,23 +205,24 @@ export class AIRouter {
     latencyMs: number;
     success: boolean;
     errorMessage: string | null;
-  }): void {
-    this.db.raw.prepare(`
-      INSERT INTO usage_records (
-        id, provider, model, agent_id, task_id, input_tokens, output_tokens,
-        estimated_cost_usd, latency_ms, success, error_message, created_at
-      ) VALUES (?, ?, ?, 'core', NULL, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      uid(),
-      entry.provider,
-      entry.model,
-      entry.inputTokens,
-      entry.outputTokens,
-      entry.estimatedCostUsd,
-      entry.latencyMs,
-      entry.success ? 1 : 0,
-      entry.errorMessage,
-      nowIso(),
+  }): Promise<void> {
+    await this.db.execute(
+      `INSERT INTO usage_records (
+         id, provider, model, agent_id, task_id, input_tokens, output_tokens,
+         estimated_cost_usd, latency_ms, success, error_message, created_at
+       ) VALUES (?, ?, ?, 'core', NULL, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        uid(),
+        entry.provider,
+        entry.model,
+        entry.inputTokens,
+        entry.outputTokens,
+        entry.estimatedCostUsd,
+        entry.latencyMs,
+        this.db.toBool(entry.success),
+        entry.errorMessage,
+        nowIso(),
+      ],
     );
   }
 }

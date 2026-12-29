@@ -1,5 +1,5 @@
-import type { VantaDatabase } from '../db/database.js';
-import { nowIso, uid } from '../db/database.js';
+import type { DatabaseAdapter } from '../db/types.js';
+import { nowIso, uid } from '../db/types.js';
 import type { BudgetLineItem, ExpenseRecord } from '../../shared/types.js';
 import { recordAuditEvent, createNotification } from '../audit.js';
 import type { PolicyEngine } from '../policy/policyEngine.js';
@@ -9,9 +9,9 @@ interface BudgetRow {
   workspace_id: string;
   name: string;
   currency: string;
-  total_proposed_ngn: number;
+  total_proposed_ngn: unknown;
   status: string;
-  updated_at: string;
+  updated_at: unknown;
 }
 
 interface LineItemRow {
@@ -19,11 +19,11 @@ interface LineItemRow {
   budget_id: string;
   category: string;
   label: string;
-  allocated_ngn: number;
-  committed_ngn: number;
-  actual_ngn: number;
-  alert_threshold_pct: number;
-  is_reserve: number;
+  allocated_ngn: unknown;
+  committed_ngn: unknown;
+  actual_ngn: unknown;
+  alert_threshold_pct: unknown;
+  is_reserve: unknown;
   notes: string;
 }
 
@@ -34,62 +34,62 @@ interface ExpenseRow {
   category: string;
   vendor: string;
   description: string;
-  amount_ngn: number;
+  amount_ngn: unknown;
   status: ExpenseRecord['status'];
   approval_id: string | null;
   recorded_by: string;
-  created_at: string;
-}
-
-function mapLine(r: LineItemRow): BudgetLineItem {
-  return {
-    id: r.id,
-    budgetId: r.budget_id,
-    category: r.category,
-    label: r.label,
-    allocatedNgn: r.allocated_ngn,
-    committedNgn: r.committed_ngn,
-    actualNgn: r.actual_ngn,
-    alertThresholdPct: r.alert_threshold_pct,
-    isReserve: r.is_reserve === 1,
-    notes: r.notes,
-  };
-}
-
-function mapExpense(r: ExpenseRow): ExpenseRecord {
-  return {
-    id: r.id,
-    budgetId: r.budget_id,
-    lineItemId: r.line_item_id,
-    category: r.category,
-    vendor: r.vendor,
-    description: r.description,
-    amountNgn: r.amount_ngn,
-    status: r.status,
-    approvalId: r.approval_id,
-    recordedBy: r.recorded_by,
-    createdAt: r.created_at,
-  };
+  created_at: unknown;
 }
 
 export class FinanceService {
   constructor(
-    private readonly db: VantaDatabase,
+    private readonly db: DatabaseAdapter,
     private readonly policyEngine: PolicyEngine,
   ) {}
 
-  public getOverview() {
-    const budget = this.db.raw.prepare('SELECT * FROM budgets WHERE id = ?').get('budget-caravan-launch') as unknown as
-      | BudgetRow
-      | undefined;
-    const lineRows = this.db.raw.prepare(
-      'SELECT * FROM budget_line_items WHERE budget_id = ? ORDER BY is_reserve ASC, allocated_ngn DESC',
-    ).all('budget-caravan-launch') as unknown as LineItemRow[];
-    const expenseRows = this.db.raw.prepare(
-      'SELECT * FROM expenses WHERE budget_id = ? ORDER BY created_at DESC LIMIT 100',
-    ).all('budget-caravan-launch') as unknown as ExpenseRow[];
+  private mapLine(r: LineItemRow): BudgetLineItem {
+    return {
+      id: r.id,
+      budgetId: r.budget_id,
+      category: r.category,
+      label: r.label,
+      allocatedNgn: this.db.toNum(r.allocated_ngn),
+      committedNgn: this.db.toNum(r.committed_ngn),
+      actualNgn: this.db.toNum(r.actual_ngn),
+      alertThresholdPct: this.db.toNum(r.alert_threshold_pct),
+      isReserve: this.db.fromBool(r.is_reserve),
+      notes: r.notes,
+    };
+  }
 
-    const lines = lineRows.map(mapLine);
+  private mapExpense(r: ExpenseRow): ExpenseRecord {
+    return {
+      id: r.id,
+      budgetId: r.budget_id,
+      lineItemId: r.line_item_id,
+      category: r.category,
+      vendor: r.vendor,
+      description: r.description,
+      amountNgn: this.db.toNum(r.amount_ngn),
+      status: r.status,
+      approvalId: r.approval_id,
+      recordedBy: r.recorded_by,
+      createdAt: this.db.toIso(r.created_at) ?? nowIso(),
+    };
+  }
+
+  public async getOverview() {
+    const budget = await this.db.queryOne<BudgetRow>('SELECT * FROM budgets WHERE id = ?', ['budget-caravan-launch']);
+    const lineRows = await this.db.query<LineItemRow>(
+      'SELECT * FROM budget_line_items WHERE budget_id = ? ORDER BY is_reserve ASC, allocated_ngn DESC',
+      ['budget-caravan-launch'],
+    );
+    const expenseRows = await this.db.query<ExpenseRow>(
+      'SELECT * FROM expenses WHERE budget_id = ? ORDER BY created_at DESC LIMIT 100',
+      ['budget-caravan-launch'],
+    );
+
+    const lines = lineRows.map((r) => this.mapLine(r));
     const allocatedNgn = lines.reduce((sum, l) => sum + l.allocatedNgn, 0);
     const committedNgn = lines.reduce((sum, l) => sum + l.committedNgn, 0);
     const actualNgn = lines.reduce((sum, l) => sum + l.actualNgn, 0);
@@ -114,21 +114,22 @@ export class FinanceService {
       }
     }
 
-    const aiUsage = this.db.raw.prepare(`
-      SELECT
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
-        COUNT(*) AS calls,
-        COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0) AS failures
-      FROM usage_records
-    `).get() as {
-      input_tokens: number;
-      output_tokens: number;
-      cost_usd: number;
-      calls: number;
-      failures: number;
-    };
+    const aiUsage = await this.db.queryOne<{
+      input_tokens: unknown;
+      output_tokens: unknown;
+      cost_usd: unknown;
+      calls: unknown;
+      failures: unknown;
+    }>(
+      `SELECT
+         COALESCE(SUM(input_tokens), 0) AS input_tokens,
+         COALESCE(SUM(output_tokens), 0) AS output_tokens,
+         COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
+         COUNT(*) AS calls,
+         COALESCE(SUM(CASE WHEN success = ? THEN 1 ELSE 0 END), 0) AS failures
+       FROM usage_records`,
+      [this.db.toBool(false)],
+    );
 
     return {
       budget: budget
@@ -136,9 +137,9 @@ export class FinanceService {
             id: budget.id,
             name: budget.name,
             currency: budget.currency,
-            totalProposedNgn: budget.total_proposed_ngn,
+            totalProposedNgn: this.db.toNum(budget.total_proposed_ngn),
             status: budget.status,
-            updatedAt: budget.updated_at,
+            updatedAt: this.db.toIso(budget.updated_at),
           }
         : null,
       totals: {
@@ -152,69 +153,72 @@ export class FinanceService {
       revenueStatus: 'Unavailable — CARAVAN is pre-launch with billing disabled.',
       costPerAcquisition: null,
       lineItems: lines,
-      expenses: expenseRows.map(mapExpense),
+      expenses: expenseRows.map((r) => this.mapExpense(r)),
       alerts,
       aiUsage: {
-        totalCalls: aiUsage.calls,
-        failedCalls: aiUsage.failures,
-        inputTokens: aiUsage.input_tokens,
-        outputTokens: aiUsage.output_tokens,
-        estimatedCostUsd: Number(aiUsage.cost_usd.toFixed(6)),
+        totalCalls: this.db.toNum(aiUsage?.calls),
+        failedCalls: this.db.toNum(aiUsage?.failures),
+        inputTokens: this.db.toNum(aiUsage?.input_tokens),
+        outputTokens: this.db.toNum(aiUsage?.output_tokens),
+        estimatedCostUsd: Number(this.db.toNum(aiUsage?.cost_usd).toFixed(6)),
       },
       reconciliationDate: nowIso().slice(0, 10),
     };
   }
 
-  public updateLineItem(
+  public async updateLineItem(
     lineItemId: string,
     patch: { allocatedNgn: number; alertThresholdPct?: number; notes?: string },
     actorId: string,
     canAuthorize: boolean,
-  ): BudgetLineItem {
+  ): Promise<BudgetLineItem> {
     if (!canAuthorize) {
       throw new Error('Only an authorized adult account holder can modify approved budget planning limits.');
     }
-    const existing = this.db.raw.prepare('SELECT * FROM budget_line_items WHERE id = ?').get(lineItemId) as unknown as
-      | LineItemRow
-      | undefined;
-    if (!existing) throw new Error('Budget line item not found.');
 
-    this.db.raw.prepare(`
-      UPDATE budget_line_items
-      SET allocated_ngn = ?, alert_threshold_pct = ?, notes = ?
-      WHERE id = ?
-    `).run(
-      patch.allocatedNgn,
-      patch.alertThresholdPct ?? existing.alert_threshold_pct,
-      patch.notes ?? existing.notes,
-      lineItemId,
-    );
+    return this.db.transaction(async (tx) => {
+      const existing = await tx.queryOne<LineItemRow>('SELECT * FROM budget_line_items WHERE id = ?', [lineItemId]);
+      if (!existing) throw new Error('Budget line item not found.');
 
-    const totalRow = this.db.raw.prepare(
-      'SELECT SUM(allocated_ngn) AS total FROM budget_line_items WHERE budget_id = ?',
-    ).get(existing.budget_id) as { total: number | null };
+      await tx.execute(
+        `UPDATE budget_line_items
+         SET allocated_ngn = ?, alert_threshold_pct = ?, notes = ?
+         WHERE id = ?`,
+        [
+          patch.allocatedNgn,
+          patch.alertThresholdPct ?? tx.toNum(existing.alert_threshold_pct),
+          patch.notes ?? existing.notes,
+          lineItemId,
+        ],
+      );
 
-    this.db.raw.prepare('UPDATE budgets SET total_proposed_ngn = ?, updated_at = ? WHERE id = ?').run(
-      totalRow.total ?? 0,
-      nowIso(),
-      existing.budget_id,
-    );
+      const totalRow = await tx.queryOne<{ total: unknown }>(
+        'SELECT SUM(allocated_ngn) AS total FROM budget_line_items WHERE budget_id = ?',
+        [existing.budget_id],
+      );
 
-    recordAuditEvent(this.db, {
-      actorId,
-      actorType: 'user',
-      action: 'budget.update_limit',
-      resourceType: 'budget_line_item',
-      resourceId: lineItemId,
-      outcome: 'success',
-      metadata: { allocatedNgn: patch.allocatedNgn },
+      await tx.execute('UPDATE budgets SET total_proposed_ngn = ?, updated_at = ? WHERE id = ?', [
+        tx.toNum(totalRow?.total),
+        nowIso(),
+        existing.budget_id,
+      ]);
+
+      await recordAuditEvent(tx, {
+        actorId,
+        actorType: 'user',
+        action: 'budget.update_limit',
+        resourceType: 'budget_line_item',
+        resourceId: lineItemId,
+        outcome: 'success',
+        metadata: { allocatedNgn: patch.allocatedNgn },
+      });
+
+      const refreshed = await tx.queryOne<LineItemRow>('SELECT * FROM budget_line_items WHERE id = ?', [lineItemId]);
+      return this.mapLine(refreshed!);
     });
-
-    const refreshed = this.db.raw.prepare('SELECT * FROM budget_line_items WHERE id = ?').get(lineItemId) as unknown as LineItemRow;
-    return mapLine(refreshed);
   }
 
-  public proposeExpense(
+  public async proposeExpense(
     input: {
       lineItemId?: string | null;
       category: string;
@@ -223,8 +227,8 @@ export class FinanceService {
       amountNgn: number;
     },
     actorId: string,
-  ): { expense: ExpenseRecord; approvalId: string | null; blocked: boolean; reason: string } {
-    const decision = this.policyEngine.evaluate({
+  ): Promise<{ expense: ExpenseRecord; approvalId: string | null; blocked: boolean; reason: string }> {
+    const decision = await this.policyEngine.evaluate({
       agentId: 'finance',
       actionType: 'finance.propose_expense',
       requiredPermissions: ['finance.propose_expense'],
@@ -237,67 +241,70 @@ export class FinanceService {
     const ts = nowIso();
 
     if (!decision.allowed && decision.ruleId === 'POL-BUDGET-EXCEEDED') {
-      this.db.raw.prepare(`
-        INSERT INTO expenses (
-          id, budget_id, line_item_id, category, vendor, description, amount_ngn, status, approval_id, recorded_by, created_at
-        ) VALUES (?, 'budget-caravan-launch', ?, ?, ?, ?, ?, 'rejected', NULL, ?, ?)
-      `).run(expenseId, input.lineItemId ?? null, input.category, input.vendor, input.description, input.amountNgn, actorId, ts);
+      await this.db.execute(
+        `INSERT INTO expenses (
+           id, budget_id, line_item_id, category, vendor, description, amount_ngn, status, approval_id, recorded_by, created_at
+         ) VALUES (?, 'budget-caravan-launch', ?, ?, ?, ?, ?, 'rejected', NULL, ?, ?)`,
+        [expenseId, input.lineItemId ?? null, input.category, input.vendor, input.description, input.amountNgn, actorId, ts],
+      );
 
-      createNotification(this.db, {
+      await createNotification(this.db, {
         severity: 'critical',
         title: 'Budget Threshold Exceeded',
         message: decision.reason,
       });
 
-      const expRow = this.db.raw.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as unknown as ExpenseRow;
-      return { expense: mapExpense(expRow), approvalId: null, blocked: true, reason: decision.reason };
+      const expRow = await this.db.queryOne<ExpenseRow>('SELECT * FROM expenses WHERE id = ?', [expenseId]);
+      return { expense: this.mapExpense(expRow!), approvalId: null, blocked: true, reason: decision.reason };
     }
 
     if (!decision.allowed) {
       throw new Error(decision.reason);
     }
 
-    // All non-zero financial expenses ALWAYS require adult-authorizer human approval
     const approvalId = uid();
-    this.db.transaction(() => {
-      this.db.raw.prepare(`
-        INSERT INTO approvals (
-          id, task_id, workspace_id, requested_by_agent_id, action_type, title, summary,
-          risk_tier, requires_adult_authorizer, estimated_cost_ngn, payload_json, status, created_at
-        ) VALUES (?, NULL, 'caravan', 'finance', 'finance.commit', ?, ?, 'high', 1, ?, ?, 'pending', ?)
-      `).run(
-        approvalId,
-        `Expense approval: ₦${input.amountNgn.toLocaleString('en-NG')} — ${input.vendor}`,
-        `${input.description} (Category: ${input.category}). Planning allocation does not authorize spending.`,
-        input.amountNgn,
-        JSON.stringify({ expenseId, category: input.category, vendor: input.vendor, amountNgn: input.amountNgn }),
-        ts,
+    await this.db.transaction(async (tx) => {
+      await tx.execute(
+        `INSERT INTO approvals (
+           id, task_id, workspace_id, requested_by_agent_id, action_type, title, summary,
+           risk_tier, requires_adult_authorizer, estimated_cost_ngn, payload_json, status, created_at
+         ) VALUES (?, NULL, 'caravan', 'finance', 'finance.commit', ?, ?, 'high', ?, ?, ?, 'pending', ?)`,
+        [
+          approvalId,
+          `Expense approval: ₦${input.amountNgn.toLocaleString('en-NG')} — ${input.vendor}`,
+          `${input.description} (Category: ${input.category}). Planning allocation does not authorize spending.`,
+          tx.toBool(true),
+          input.amountNgn,
+          JSON.stringify({ expenseId, category: input.category, vendor: input.vendor, amountNgn: input.amountNgn }),
+          ts,
+        ],
       );
 
-      this.db.raw.prepare(`
-        INSERT INTO expenses (
-          id, budget_id, line_item_id, category, vendor, description, amount_ngn, status, approval_id, recorded_by, created_at
-        ) VALUES (?, 'budget-caravan-launch', ?, ?, ?, ?, ?, 'awaiting_approval', ?, ?, ?)
-      `).run(
-        expenseId,
-        input.lineItemId ?? null,
-        input.category,
-        input.vendor,
-        input.description,
-        input.amountNgn,
-        approvalId,
-        actorId,
-        ts,
+      await tx.execute(
+        `INSERT INTO expenses (
+           id, budget_id, line_item_id, category, vendor, description, amount_ngn, status, approval_id, recorded_by, created_at
+         ) VALUES (?, 'budget-caravan-launch', ?, ?, ?, ?, ?, 'awaiting_approval', ?, ?, ?)`,
+        [
+          expenseId,
+          input.lineItemId ?? null,
+          input.category,
+          input.vendor,
+          input.description,
+          input.amountNgn,
+          approvalId,
+          actorId,
+          ts,
+        ],
       );
     });
 
-    createNotification(this.db, {
+    await createNotification(this.db, {
       severity: 'warning',
       title: 'Financial Approval Required',
       message: `Proposed expense of ₦${input.amountNgn.toLocaleString('en-NG')} to ${input.vendor} awaits adult authorizer review.`,
     });
 
-    const expRow = this.db.raw.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as unknown as ExpenseRow;
-    return { expense: mapExpense(expRow), approvalId, blocked: false, reason: decision.reason };
+    const expRow = await this.db.queryOne<ExpenseRow>('SELECT * FROM expenses WHERE id = ?', [expenseId]);
+    return { expense: this.mapExpense(expRow!), approvalId, blocked: false, reason: decision.reason };
   }
 }

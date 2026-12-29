@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { VantaDatabase } from '../db/database.js';
-import { nowIso } from '../db/database.js';
+import type { DatabaseAdapter } from '../db/types.js';
+import { nowIso, parseJsonField } from '../db/types.js';
 import { decryptSecret, encryptSecret } from '../crypto.js';
 import { recordAuditEvent } from '../audit.js';
 import type { CapabilityStatus, IntegrationRecord } from '../../shared/types.js';
@@ -15,60 +15,60 @@ interface IntegrationRow {
   auth_status: 'authenticated' | 'unauthenticated' | 'expired' | 'not_configured';
   capability_status: CapabilityStatus;
   health_status: 'healthy' | 'degraded' | 'unavailable' | 'unknown';
-  supported_actions_json: string;
+  supported_actions_json: unknown;
   unsupported_notes: string;
-  granted_permissions_json: string;
-  requires_oauth: number;
+  granted_permissions_json: unknown;
+  requires_oauth: unknown;
   encrypted_credentials: string | null;
-  last_success_at: string | null;
+  last_success_at: unknown;
   last_error: string | null;
-  updated_at: string;
-}
-
-function mapIntegration(r: IntegrationRow): IntegrationRecord {
-  return {
-    id: r.id,
-    name: r.name,
-    category: r.category,
-    description: r.description,
-    connectionStatus: r.connection_status,
-    authStatus: r.auth_status,
-    capabilityStatus: r.capability_status,
-    healthStatus: r.health_status,
-    supportedActions: JSON.parse(r.supported_actions_json || '[]') as string[],
-    unsupportedNotes: r.unsupported_notes,
-    grantedPermissions: JSON.parse(r.granted_permissions_json || '[]') as string[],
-    requiresOAuth: r.requires_oauth === 1,
-    lastSuccessAt: r.last_success_at,
-    lastError: r.last_error,
-    hasStoredSecret: Boolean(r.encrypted_credentials),
-    updatedAt: r.updated_at,
-  };
+  updated_at: unknown;
 }
 
 export class IntegrationsVault {
   constructor(
-    private readonly db: VantaDatabase,
+    private readonly db: DatabaseAdapter,
     private readonly masterKey: Buffer,
   ) {}
 
-  public list(): IntegrationRecord[] {
-    const rows = this.db.raw.prepare('SELECT * FROM integrations ORDER BY category, name').all() as unknown as IntegrationRow[];
-    return rows.map(mapIntegration);
+  private mapIntegration(r: IntegrationRow): IntegrationRecord {
+    return {
+      id: r.id,
+      name: r.name,
+      category: r.category,
+      description: r.description,
+      connectionStatus: r.connection_status,
+      authStatus: r.auth_status,
+      capabilityStatus: r.capability_status,
+      healthStatus: r.health_status,
+      supportedActions: parseJsonField<string[]>(r.supported_actions_json, []),
+      unsupportedNotes: r.unsupported_notes,
+      grantedPermissions: parseJsonField<string[]>(r.granted_permissions_json, []),
+      requiresOAuth: this.db.fromBool(r.requires_oauth),
+      lastSuccessAt: this.db.toIso(r.last_success_at),
+      lastError: r.last_error,
+      hasStoredSecret: Boolean(r.encrypted_credentials),
+      updatedAt: this.db.toIso(r.updated_at) ?? nowIso(),
+    };
   }
 
-  public get(id: string): IntegrationRecord | null {
-    const row = this.db.raw.prepare('SELECT * FROM integrations WHERE id = ?').get(id) as unknown as IntegrationRow | undefined;
-    return row ? mapIntegration(row) : null;
+  public async list(): Promise<IntegrationRecord[]> {
+    const rows = await this.db.query<IntegrationRow>('SELECT * FROM integrations ORDER BY category, name');
+    return rows.map((r) => this.mapIntegration(r));
   }
 
-  public storeCredentials(
+  public async get(id: string): Promise<IntegrationRecord | null> {
+    const row = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
+    return row ? this.mapIntegration(row) : null;
+  }
+
+  public async storeCredentials(
     id: string,
     credentials: Record<string, string>,
     permissions: string[],
     actorId: string,
-  ): IntegrationRecord {
-    const existing = this.db.raw.prepare('SELECT * FROM integrations WHERE id = ?').get(id) as unknown as IntegrationRow | undefined;
+  ): Promise<IntegrationRecord> {
+    const existing = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
     if (!existing) throw new Error('Integration not found.');
     if (Object.keys(credentials).length === 0) {
       throw new Error('At least one credential field is required.');
@@ -76,22 +76,21 @@ export class IntegrationsVault {
 
     const encrypted = encryptSecret(JSON.stringify(credentials), this.masterKey);
     const ts = nowIso();
-    // Storing credentials does NOT fabricate verified live connection!
-    // Status honestly becomes awaiting_approval / unauthenticated until a real health probe verifies it.
-    this.db.raw.prepare(`
-      UPDATE integrations
-      SET encrypted_credentials = ?,
-          granted_permissions_json = ?,
-          connection_status = 'disconnected',
-          auth_status = 'unauthenticated',
-          capability_status = 'awaiting_configuration',
-          health_status = 'unknown',
-          last_error = 'Credentials encrypted and stored. Live external verification has not yet run.',
-          updated_at = ?
-      WHERE id = ?
-    `).run(encrypted, JSON.stringify(permissions), ts, id);
+    await this.db.execute(
+      `UPDATE integrations
+       SET encrypted_credentials = ?,
+           granted_permissions_json = ?,
+           connection_status = 'disconnected',
+           auth_status = 'unauthenticated',
+           capability_status = 'awaiting_configuration',
+           health_status = 'unknown',
+           last_error = 'Credentials encrypted and stored. Live external verification has not yet run.',
+           updated_at = ?
+       WHERE id = ?`,
+      [encrypted, JSON.stringify(permissions), ts, id],
+    );
 
-    recordAuditEvent(this.db, {
+    await recordAuditEvent(this.db, {
       actorId,
       actorType: 'user',
       action: 'integration.store_credentials',
@@ -101,27 +100,28 @@ export class IntegrationsVault {
       metadata: { fieldsStored: Object.keys(credentials), permissions },
     });
 
-    return this.get(id)!;
+    return (await this.get(id))!;
   }
 
-  public disconnect(id: string, actorId: string): IntegrationRecord {
-    const existing = this.db.raw.prepare('SELECT * FROM integrations WHERE id = ?').get(id) as unknown as IntegrationRow | undefined;
+  public async disconnect(id: string, actorId: string): Promise<IntegrationRecord> {
+    const existing = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
     if (!existing) throw new Error('Integration not found.');
     const ts = nowIso();
-    this.db.raw.prepare(`
-      UPDATE integrations
-      SET encrypted_credentials = NULL,
-          connection_status = 'disconnected',
-          auth_status = 'not_configured',
-          capability_status = ?,
-          health_status = 'unavailable',
-          granted_permissions_json = '[]',
-          last_error = 'Disconnected by user.',
-          updated_at = ?
-      WHERE id = ?
-    `).run(id === 'browser_automation' ? 'planned' : 'awaiting_configuration', ts, id);
+    await this.db.execute(
+      `UPDATE integrations
+       SET encrypted_credentials = NULL,
+           connection_status = 'disconnected',
+           auth_status = 'not_configured',
+           capability_status = ?,
+           health_status = 'unavailable',
+           granted_permissions_json = '[]',
+           last_error = 'Disconnected by user.',
+           updated_at = ?
+       WHERE id = ?`,
+      [id === 'browser_automation' ? 'planned' : 'awaiting_configuration', ts, id],
+    );
 
-    recordAuditEvent(this.db, {
+    await recordAuditEvent(this.db, {
       actorId,
       actorType: 'user',
       action: 'integration.disconnect',
@@ -130,40 +130,42 @@ export class IntegrationsVault {
       outcome: 'success',
     });
 
-    return this.get(id)!;
+    return (await this.get(id))!;
   }
 
-  public markExpired(id: string, reason: string): void {
-    this.db.raw.prepare(`
-      UPDATE integrations
-      SET auth_status = 'expired',
-          connection_status = 'error',
-          health_status = 'degraded',
-          last_error = ?,
-          updated_at = ?
-      WHERE id = ?
-    `).run(reason, nowIso(), id);
+  public async markExpired(id: string, reason: string): Promise<void> {
+    await this.db.execute(
+      `UPDATE integrations
+       SET auth_status = 'expired',
+           connection_status = 'error',
+           health_status = 'degraded',
+           last_error = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      [reason, nowIso(), id],
+    );
   }
 
-  public decryptForAuthorizedAgent(
+  public async decryptForAuthorizedAgent(
     id: string,
     agentId: string,
     action: string,
-  ): Record<string, string> {
-    const row = this.db.raw.prepare('SELECT * FROM integrations WHERE id = ?').get(id) as unknown as IntegrationRow | undefined;
+  ): Promise<Record<string, string>> {
+    const row = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
     if (!row || !row.encrypted_credentials) {
       throw new Error(`Integration '${id}' has no stored credentials.`);
     }
     if (row.auth_status === 'expired') {
       throw new Error(`Integration '${id}' credentials are expired. Re-authentication required.`);
     }
-    const perm = this.db.raw.prepare(`
-      SELECT allowed_actions_json FROM integration_permissions
-      WHERE integration_id = ? AND agent_id = ?
-    `).get(id, agentId) as { allowed_actions_json: string } | undefined;
+    const perm = await this.db.queryOne<{ allowed_actions_json: unknown }>(
+      `SELECT allowed_actions_json FROM integration_permissions
+       WHERE integration_id = ? AND agent_id = ?`,
+      [id, agentId],
+    );
 
     if (!perm) {
-      recordAuditEvent(this.db, {
+      await recordAuditEvent(this.db, {
         actorId: agentId,
         actorType: 'agent',
         action: `integration.access:${action}`,
@@ -175,7 +177,7 @@ export class IntegrationsVault {
       throw new Error(`Agent '${agentId}' is not authorized to access credentials for '${id}'.`);
     }
 
-    const allowed = JSON.parse(perm.allowed_actions_json || '[]') as string[];
+    const allowed = parseJsonField<string[]>(perm.allowed_actions_json, []);
     if (!allowed.includes(action)) {
       throw new Error(`Agent '${agentId}' is not permitted to perform '${action}' on '${id}'.`);
     }
@@ -183,14 +185,14 @@ export class IntegrationsVault {
     return JSON.parse(decryptSecret(row.encrypted_credentials, this.masterKey)) as Record<string, string>;
   }
 
-  public inspectLocalRepositoryReadonly(repoRoot = process.cwd()): {
+  public async inspectLocalRepositoryReadonly(repoRoot = process.cwd()): Promise<{
     rootExists: boolean;
     topLevelEntries: string[];
     fileCountSample: number;
     hasPackageJson: boolean;
     hasPostgresMigration: boolean;
     checkedAt: string;
-  } {
+  }> {
     const rootExists = fs.existsSync(repoRoot);
     if (!rootExists) {
       return {
@@ -217,9 +219,10 @@ export class IntegrationsVault {
     };
 
     const ts = nowIso();
-    this.db.raw.prepare(`
-      UPDATE integrations SET last_success_at = ?, health_status = 'healthy', updated_at = ? WHERE id = 'github'
-    `).run(ts, ts);
+    await this.db.execute(
+      `UPDATE integrations SET last_success_at = ?, health_status = 'healthy', updated_at = ? WHERE id = 'github'`,
+      [ts, ts],
+    );
 
     return {
       rootExists: true,

@@ -1,7 +1,7 @@
-import type { VantaDatabase } from '../db/database.js';
+import type { DatabaseAdapter, QueryExecutor } from '../db/types.js';
+import { nowIso } from '../db/types.js';
 import type { AgentId, KillSwitchState, PolicyDecision, RiskTier } from '../../shared/types.js';
 import { recordAuditEvent } from '../audit.js';
-import { nowIso } from '../db/database.js';
 
 export interface PolicyEvaluationInput {
   agentId: AgentId | 'core';
@@ -72,19 +72,17 @@ const ALLOWED_AUTONOMOUS_INTERNAL_ACTIONS = new Set([
 ]);
 
 export class PolicyEngine {
-  constructor(private readonly db: VantaDatabase) {}
+  constructor(private readonly db: DatabaseAdapter) {}
 
-  public getKillSwitchState(): KillSwitchState {
-    const row = this.db.raw.prepare('SELECT * FROM kill_switch_state WHERE id = 1').get() as
-      | {
-          active: number;
-          reason: string | null;
-          activated_by: string | null;
-          activated_at: string | null;
-          reactivated_by: string | null;
-          reactivated_at: string | null;
-        }
-      | undefined;
+  public async getKillSwitchState(exec: QueryExecutor = this.db): Promise<KillSwitchState> {
+    const row = await exec.queryOne<{
+      active: unknown;
+      reason: string | null;
+      activated_by: string | null;
+      activated_at: unknown;
+      reactivated_by: string | null;
+      reactivated_at: unknown;
+    }>('SELECT * FROM kill_switch_state WHERE id = 1');
     if (!row) {
       return {
         active: false,
@@ -96,53 +94,64 @@ export class PolicyEngine {
       };
     }
     return {
-      active: row.active === 1,
+      active: exec.fromBool(row.active),
       reason: row.reason,
       activatedBy: row.activated_by,
-      activatedAt: row.activated_at,
+      activatedAt: exec.toIso(row.activated_at),
       reactivatedBy: row.reactivated_by,
-      reactivatedAt: row.reactivated_at,
+      reactivatedAt: exec.toIso(row.reactivated_at),
     };
   }
 
-  public activateKillSwitch(actorId: string, reason: string): KillSwitchState {
+  public async activateKillSwitch(actorId: string, reason: string): Promise<KillSwitchState> {
     const ts = nowIso();
-    this.db.raw.prepare(`
-      UPDATE kill_switch_state
-      SET active = 1, reason = ?, activated_by = ?, activated_at = ?
-      WHERE id = 1
-    `).run(reason.trim(), actorId, ts);
+    const cleanReason = reason.trim();
+    return this.db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE kill_switch_state
+         SET active = ?, reason = ?, activated_by = ?, activated_at = ?
+         WHERE id = 1`,
+        [tx.toBool(true), cleanReason, actorId, ts],
+      );
 
-    // Cancel queued/planning/running autonomous tasks cleanly while preserving audit history
-    this.db.raw.prepare(`
-      UPDATE tasks
-      SET status = 'cancelled',
-          error_message = ?,
-          updated_at = ?
-      WHERE status IN ('queued', 'planning', 'running')
-    `).run(`Stopped by global emergency kill switch: ${reason.trim()}`, ts);
+      // Cancel queued/planning/running autonomous tasks cleanly across ALL instances sharing this DB
+      await tx.execute(
+        `UPDATE tasks
+         SET status = 'cancelled',
+             lease_owner = NULL,
+             lease_token = NULL,
+             lease_expires_at = NULL,
+             fence_version = fence_version + 1,
+             failure_class = 'kill_switch',
+             error_message = ?,
+             updated_at = ?
+         WHERE status IN ('queued', 'planning', 'running')`,
+        [`Stopped by global emergency kill switch: ${cleanReason}`, ts],
+      );
 
-    // Pause active agents
-    this.db.raw.prepare(`
-      UPDATE agents SET status = 'paused', updated_at = ?
-    `).run(ts);
+      await tx.execute(`UPDATE agents SET status = 'paused', updated_at = ?`, [ts]);
 
-    recordAuditEvent(this.db, {
-      actorId,
-      actorType: 'user',
-      action: 'kill_switch.activate',
-      resourceType: 'system',
-      resourceId: 'kill_switch',
-      outcome: 'success',
-      metadata: { reason: reason.trim() },
+      await recordAuditEvent(tx, {
+        actorId,
+        actorType: 'user',
+        action: 'kill_switch.activate',
+        resourceType: 'system',
+        resourceId: 'kill_switch',
+        outcome: 'success',
+        metadata: { reason: cleanReason },
+      });
+
+      return this.getKillSwitchState(tx);
     });
-
-    return this.getKillSwitchState();
   }
 
-  public reactivateFromKillSwitch(actorId: string, actorIsAdminOrOwner: boolean, reason: string): KillSwitchState {
+  public async reactivateFromKillSwitch(
+    actorId: string,
+    actorIsAdminOrOwner: boolean,
+    reason: string,
+  ): Promise<KillSwitchState> {
     if (!actorIsAdminOrOwner) {
-      recordAuditEvent(this.db, {
+      await recordAuditEvent(this.db, {
         actorId,
         actorType: 'user',
         action: 'kill_switch.reactivate',
@@ -155,31 +164,34 @@ export class PolicyEngine {
     }
 
     const ts = nowIso();
-    this.db.raw.prepare(`
-      UPDATE kill_switch_state
-      SET active = 0, reason = NULL, reactivated_by = ?, reactivated_at = ?
-      WHERE id = 1
-    `).run(actorId, ts);
+    return this.db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE kill_switch_state
+         SET active = ?, reason = NULL, reactivated_by = ?, reactivated_at = ?
+         WHERE id = 1`,
+        [tx.toBool(false), actorId, ts],
+      );
 
-    this.db.raw.prepare(`UPDATE agents SET status = 'idle', updated_at = ?`).run(ts);
+      await tx.execute(`UPDATE agents SET status = 'idle', updated_at = ?`, [ts]);
 
-    recordAuditEvent(this.db, {
-      actorId,
-      actorType: 'user',
-      action: 'kill_switch.reactivate',
-      resourceType: 'system',
-      resourceId: 'kill_switch',
-      outcome: 'success',
-      metadata: { reason: reason.trim() },
+      await recordAuditEvent(tx, {
+        actorId,
+        actorType: 'user',
+        action: 'kill_switch.reactivate',
+        resourceType: 'system',
+        resourceId: 'kill_switch',
+        outcome: 'success',
+        metadata: { reason: reason.trim() },
+      });
+
+      return this.getKillSwitchState(tx);
     });
-
-    return this.getKillSwitchState();
   }
 
-  public evaluate(input: PolicyEvaluationInput): PolicyDecision {
-    const decision = this.evaluateInternal(input);
+  public async evaluate(input: PolicyEvaluationInput, exec: QueryExecutor = this.db): Promise<PolicyDecision> {
+    const decision = await this.evaluateInternal(input, exec);
 
-    recordAuditEvent(this.db, {
+    await recordAuditEvent(exec, {
       actorId: input.actorId,
       actorType: 'policy',
       action: `policy.evaluate:${input.actionType}`,
@@ -199,9 +211,9 @@ export class PolicyEngine {
     return decision;
   }
 
-  private evaluateInternal(input: PolicyEvaluationInput): PolicyDecision {
-    // 1. Global kill switch ALWAYS wins — cannot be overridden by any agent or model
-    const killSwitch = this.getKillSwitchState();
+  private async evaluateInternal(input: PolicyEvaluationInput, exec: QueryExecutor): Promise<PolicyDecision> {
+    // 1. Global kill switch read directly from durable shared DB state (never cached in memory!)
+    const killSwitch = await this.getKillSwitchState(exec);
     if (killSwitch.active) {
       return {
         allowed: false,
@@ -214,7 +226,7 @@ export class PolicyEngine {
       };
     }
 
-    // 2. Opt-out protection for outreach
+    // 2. Opt-out protection
     if (input.recipientOptedOut) {
       return {
         allowed: false,
@@ -227,7 +239,7 @@ export class PolicyEngine {
       };
     }
 
-    // 3. Hard-denied autonomous agent actions (even governance agent cannot override policy)
+    // 3. Hard-denied autonomous agent actions
     if (ALWAYS_HARD_DENIED_FOR_AGENTS.has(input.actionType)) {
       return {
         allowed: false,
@@ -243,7 +255,7 @@ export class PolicyEngine {
     // 4. Financial / budget threshold checks
     const estimatedCost = input.estimatedCostNgn ?? 0;
     if (estimatedCost > 0) {
-      const budgetCheck = this.checkBudgetHeadroom(input.budgetCategory ?? null, estimatedCost);
+      const budgetCheck = await this.checkBudgetHeadroom(input.budgetCategory ?? null, estimatedCost, exec);
       if (!budgetCheck.withinBudget) {
         return {
           allowed: false,
@@ -255,7 +267,6 @@ export class PolicyEngine {
           blockedByKillSwitch: false,
         };
       }
-      // Any nonzero financial commitment requires adult-authorized human approval
       return {
         allowed: true,
         requiresApproval: true,
@@ -267,7 +278,7 @@ export class PolicyEngine {
       };
     }
 
-    // 5. Actions that always require an adult authorizer
+    // 5. Actions requiring an adult authorizer
     if (
       ALWAYS_ADULT_AUTHORIZER_ACTIONS.has(input.actionType) ||
       input.isDestructive ||
@@ -284,7 +295,7 @@ export class PolicyEngine {
       };
     }
 
-    // 6. External write operations / sensitive comms require human approval
+    // 6. External write operations / sensitive comms
     if (APPROVAL_REQUIRED_ACTIONS.has(input.actionType) || input.isExternalWrite) {
       return {
         allowed: true,
@@ -299,15 +310,16 @@ export class PolicyEngine {
 
     // 7. Agent-specific permission matrix check (least privilege isolation)
     if (input.agentId !== 'core') {
-      const agentPerms = this.db.raw.prepare(`
-        SELECT permission, effect, requires_adult_authorizer
-        FROM agent_permissions
-        WHERE agent_id = ?
-      `).all(input.agentId) as Array<{
+      const agentPerms = await exec.query<{
         permission: string;
         effect: 'allow' | 'require_approval' | 'deny';
-        requires_adult_authorizer: number;
-      }>;
+        requires_adult_authorizer: unknown;
+      }>(
+        `SELECT permission, effect, requires_adult_authorizer
+         FROM agent_permissions
+         WHERE agent_id = ?`,
+        [input.agentId],
+      );
 
       const permMap = new Map(agentPerms.map((p) => [p.permission, p]));
       let maxRisk: RiskTier = 'low';
@@ -331,7 +343,7 @@ export class PolicyEngine {
           return {
             allowed: false,
             requiresApproval: false,
-            requiresAdultAuthorizer: record.requires_adult_authorizer === 1,
+            requiresAdultAuthorizer: exec.fromBool(record.requires_adult_authorizer),
             riskTier: 'critical',
             reason: `Permission '${perm}' is explicitly denied for agent '${input.agentId}'.`,
             ruleId: 'POL-AGENT-DENY',
@@ -341,7 +353,7 @@ export class PolicyEngine {
         if (record.effect === 'require_approval') {
           needsApproval = true;
           maxRisk = 'high';
-          if (record.requires_adult_authorizer === 1) {
+          if (exec.fromBool(record.requires_adult_authorizer)) {
             needsAdult = true;
             maxRisk = 'critical';
           }
@@ -361,6 +373,7 @@ export class PolicyEngine {
       }
     }
 
+    // 8. Fail-closed allowlist for autonomous internal actions
     if (!ALLOWED_AUTONOMOUS_INTERNAL_ACTIONS.has(input.actionType)) {
       return {
         allowed: false,
@@ -384,20 +397,25 @@ export class PolicyEngine {
     };
   }
 
-  public checkBudgetHeadroom(
+  public async checkBudgetHeadroom(
     category: string | null,
     additionalAmountNgn: number,
-  ): { withinBudget: boolean; reason: string; remainingNgn: number } {
+    exec: QueryExecutor = this.db,
+  ): Promise<{ withinBudget: boolean; reason: string; remainingNgn: number }> {
     if (category) {
-      const line = this.db.raw.prepare(`
-        SELECT label, allocated_ngn, committed_ngn, actual_ngn
-        FROM budget_line_items
-        WHERE category = ? AND budget_id = 'budget-caravan-launch'
-      `).get(category) as
-        | { label: string; allocated_ngn: number; committed_ngn: number; actual_ngn: number }
-        | undefined;
+      const line = await exec.queryOne<{
+        label: string;
+        allocated_ngn: unknown;
+        committed_ngn: unknown;
+        actual_ngn: unknown;
+      }>(
+        `SELECT label, allocated_ngn, committed_ngn, actual_ngn
+         FROM budget_line_items
+         WHERE category = ? AND budget_id = 'budget-caravan-launch'`,
+        [category],
+      );
       if (line) {
-        const remaining = line.allocated_ngn - line.committed_ngn - line.actual_ngn;
+        const remaining = exec.toNum(line.allocated_ngn) - exec.toNum(line.committed_ngn) - exec.toNum(line.actual_ngn);
         if (additionalAmountNgn > remaining) {
           return {
             withinBudget: false,
@@ -413,12 +431,12 @@ export class PolicyEngine {
       }
     }
 
-    const total = this.db.raw.prepare(`
-      SELECT SUM(allocated_ngn) AS alloc, SUM(committed_ngn) AS committed, SUM(actual_ngn) AS actual
-      FROM budget_line_items WHERE budget_id = 'budget-caravan-launch'
-    `).get() as { alloc: number | null; committed: number | null; actual: number | null };
+    const total = await exec.queryOne<{ alloc: unknown; committed: unknown; actual: unknown }>(
+      `SELECT SUM(allocated_ngn) AS alloc, SUM(committed_ngn) AS committed, SUM(actual_ngn) AS actual
+       FROM budget_line_items WHERE budget_id = 'budget-caravan-launch'`,
+    );
 
-    const remainingTotal = (total.alloc ?? 0) - (total.committed ?? 0) - (total.actual ?? 0);
+    const remainingTotal = exec.toNum(total?.alloc) - exec.toNum(total?.committed) - exec.toNum(total?.actual);
     if (additionalAmountNgn > remainingTotal) {
       return {
         withinBudget: false,

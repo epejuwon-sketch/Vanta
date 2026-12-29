@@ -1,5 +1,5 @@
-import type { VantaDatabase } from '../db/database.js';
-import { nowIso, uid } from '../db/database.js';
+import type { DatabaseAdapter } from '../db/types.js';
+import { nowIso, uid } from '../db/types.js';
 import type { AgentId } from '../../shared/types.js';
 import type { IntegrationsVault } from '../integrations/vault.js';
 import { recordExecutionLog } from '../audit.js';
@@ -12,20 +12,20 @@ export interface StepExecutionResult {
 
 export class AgentRunner {
   constructor(
-    private readonly db: VantaDatabase,
+    private readonly db: DatabaseAdapter,
     private readonly vault: IntegrationsVault,
   ) {}
 
-  public executeStep(params: {
+  public async executeStep(params: {
     taskId: string;
     agentId: AgentId;
     actionType: string;
     title: string;
     description: string;
-  }): StepExecutionResult {
+  }): Promise<StepExecutionResult> {
     const { taskId, agentId, actionType, title } = params;
 
-    recordExecutionLog(this.db, {
+    await recordExecutionLog(this.db, {
       taskId,
       agentId,
       level: 'info',
@@ -35,12 +35,12 @@ export class AgentRunner {
 
     switch (agentId) {
       case 'growth': {
-        const prospects = (this.db.raw.prepare('SELECT COUNT(*) AS c FROM prospects').get() as { c: number }).c;
-        const opps = (this.db.raw.prepare('SELECT COUNT(*) AS c FROM funding_opportunities').get() as { c: number }).c;
-        const verifiedOpps = (
-          this.db.raw.prepare("SELECT COUNT(*) AS c FROM funding_opportunities WHERE verification_status = 'verified'").get() as { c: number }
-        ).c;
-        const campaigns = (this.db.raw.prepare('SELECT COUNT(*) AS c FROM campaigns').get() as { c: number }).c;
+        const prospects = this.db.toNum((await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM prospects'))?.c);
+        const opps = this.db.toNum((await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM funding_opportunities'))?.c);
+        const verifiedOpps = this.db.toNum(
+          (await this.db.queryOne<{ c: unknown }>("SELECT COUNT(*) AS c FROM funding_opportunities WHERE verification_status = 'verified'"))?.c,
+        );
+        const campaigns = this.db.toNum((await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM campaigns'))?.c);
         return {
           success: true,
           output: {
@@ -57,9 +57,11 @@ export class AgentRunner {
       }
 
       case 'sales': {
-        const allProspects = (this.db.raw.prepare('SELECT COUNT(*) AS c FROM prospects').get() as { c: number }).c;
-        const optedOut = (this.db.raw.prepare('SELECT COUNT(*) AS c FROM prospects WHERE opted_out = 1').get() as { c: number }).c;
-        this.recordAgentMessage(taskId, 'sales', 'governance', 'compliance_check', 'verified', {
+        const allProspects = this.db.toNum((await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM prospects'))?.c);
+        const optedOut = this.db.toNum(
+          (await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM prospects WHERE opted_out = ?', [this.db.toBool(true)]))?.c,
+        );
+        await this.recordAgentMessage(taskId, 'sales', 'governance', 'compliance_check', 'verified', {
           totalProspects: allProspects,
           optedOutCount: optedOut,
           externalMessagesSent: 0,
@@ -77,7 +79,7 @@ export class AgentRunner {
       }
 
       case 'marketing': {
-        const drafts = (this.db.raw.prepare('SELECT COUNT(*) AS c FROM campaigns').get() as { c: number }).c;
+        const drafts = this.db.toNum((await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM campaigns'))?.c);
         return {
           success: true,
           output: {
@@ -90,13 +92,13 @@ export class AgentRunner {
       }
 
       case 'research': {
-        const total = (this.db.raw.prepare('SELECT COUNT(*) AS c FROM funding_opportunities').get() as { c: number }).c;
-        const pending = (
-          this.db.raw.prepare("SELECT COUNT(*) AS c FROM funding_opportunities WHERE verification_status = 'pending'").get() as { c: number }
-        ).c;
-        const verified = (
-          this.db.raw.prepare("SELECT COUNT(*) AS c FROM funding_opportunities WHERE verification_status = 'verified'").get() as { c: number }
-        ).c;
+        const total = this.db.toNum((await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM funding_opportunities'))?.c);
+        const pending = this.db.toNum(
+          (await this.db.queryOne<{ c: unknown }>("SELECT COUNT(*) AS c FROM funding_opportunities WHERE verification_status = 'pending'"))?.c,
+        );
+        const verified = this.db.toNum(
+          (await this.db.queryOne<{ c: unknown }>("SELECT COUNT(*) AS c FROM funding_opportunities WHERE verification_status = 'verified'"))?.c,
+        );
         return {
           success: true,
           output: {
@@ -113,13 +115,13 @@ export class AgentRunner {
       }
 
       case 'engineering': {
-        const repoInfo = this.vault.inspectLocalRepositoryReadonly();
-        const dbHealthy = true;
+        const repoInfo = await this.vault.inspectLocalRepositoryReadonly();
         return {
           success: true,
           output: {
             repository: repoInfo,
-            databaseHealthy: dbHealthy,
+            databaseHealthy: await this.db.isHealthy(),
+            databaseDialect: this.db.dialect,
             productionChangesPerformed: 0,
           },
           evidenceSummary: `Read-only repo inspection verified ${repoInfo.fileCountSample} project files, package.json=${repoInfo.hasPackageJson}, postgresMigration=${repoInfo.hasPostgresMigration}.`,
@@ -127,26 +129,29 @@ export class AgentRunner {
       }
 
       case 'finance': {
-        const totals = this.db.raw.prepare(`
-          SELECT
-            COALESCE(SUM(allocated_ngn), 0) AS allocated,
-            COALESCE(SUM(committed_ngn), 0) AS committed,
-            COALESCE(SUM(actual_ngn), 0) AS actual
-          FROM budget_line_items WHERE budget_id = 'budget-caravan-launch'
-        `).get() as { allocated: number; committed: number; actual: number };
-        const remaining = totals.allocated - totals.committed - totals.actual;
+        const totals = await this.db.queryOne<{ allocated: unknown; committed: unknown; actual: unknown }>(
+          `SELECT
+             COALESCE(SUM(allocated_ngn), 0) AS allocated,
+             COALESCE(SUM(committed_ngn), 0) AS committed,
+             COALESCE(SUM(actual_ngn), 0) AS actual
+           FROM budget_line_items WHERE budget_id = 'budget-caravan-launch'`,
+        );
+        const allocated = this.db.toNum(totals?.allocated);
+        const committed = this.db.toNum(totals?.committed);
+        const actual = this.db.toNum(totals?.actual);
+        const remaining = allocated - committed - actual;
         return {
           success: true,
           output: {
             currency: 'NGN',
-            allocatedPlanningNgn: totals.allocated,
-            committedNgn: totals.committed,
-            actualNgn: totals.actual,
+            allocatedPlanningNgn: allocated,
+            committedNgn: committed,
+            actualNgn: actual,
             remainingPlanningNgn: remaining,
             transfersExecuted: 0,
             billingEnabled: false,
           },
-          evidenceSummary: `Reconciled CARAVAN planning budget: ₦${totals.allocated.toLocaleString('en-NG')} proposed, ₦${totals.committed.toLocaleString('en-NG')} committed, ₦${totals.actual.toLocaleString('en-NG')} actual, ₦${remaining.toLocaleString('en-NG')} remaining. 0 transfers executed.`,
+          evidenceSummary: `Reconciled CARAVAN planning budget: ₦${allocated.toLocaleString('en-NG')} proposed, ₦${committed.toLocaleString('en-NG')} committed, ₦${actual.toLocaleString('en-NG')} actual, ₦${remaining.toLocaleString('en-NG')} remaining. 0 transfers executed.`,
         };
       }
 
@@ -164,20 +169,20 @@ export class AgentRunner {
       }
 
       case 'governance': {
-        const denied24h = (
-          this.db.raw.prepare("SELECT COUNT(*) AS c FROM audit_events WHERE outcome = 'denied'").get() as { c: number }
-        ).c;
-        const pendingApprovals = (
-          this.db.raw.prepare("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'").get() as { c: number }
-        ).c;
-        const flaggedDocs = (
-          this.db.raw.prepare('SELECT COUNT(*) AS c FROM knowledge_documents WHERE injection_flagged = 1').get() as { c: number }
-        ).c;
-        const ks = this.db.raw.prepare('SELECT active FROM kill_switch_state WHERE id = 1').get() as { active: number };
+        const denied24h = this.db.toNum(
+          (await this.db.queryOne<{ c: unknown }>("SELECT COUNT(*) AS c FROM audit_events WHERE outcome = 'denied'"))?.c,
+        );
+        const pendingApprovals = this.db.toNum(
+          (await this.db.queryOne<{ c: unknown }>("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'"))?.c,
+        );
+        const flaggedDocs = this.db.toNum(
+          (await this.db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM knowledge_documents WHERE injection_flagged = ?', [this.db.toBool(true)]))?.c,
+        );
+        const ks = await this.db.queryOne<{ active: unknown }>('SELECT active FROM kill_switch_state WHERE id = 1');
         return {
           success: true,
           output: {
-            killSwitchActive: ks.active === 1,
+            killSwitchActive: this.db.fromBool(ks?.active),
             deniedPolicyEvents: denied24h,
             pendingApprovals,
             promptInjectionFlags: flaggedDocs,
@@ -189,17 +194,18 @@ export class AgentRunner {
     }
   }
 
-  public recordAgentMessage(
+  public async recordAgentMessage(
     taskId: string | null,
     fromAgentId: string,
     toAgentId: string,
     messageType: string,
     claimStatus: 'verified' | 'unverified' | 'disputed' | 'info',
     payload: Record<string, unknown>,
-  ): void {
-    this.db.raw.prepare(`
-      INSERT INTO agent_messages (id, task_id, from_agent_id, to_agent_id, message_type, claim_status, payload_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(uid(), taskId, fromAgentId, toAgentId, messageType, claimStatus, JSON.stringify(payload), nowIso());
+  ): Promise<void> {
+    await this.db.execute(
+      `INSERT INTO agent_messages (id, task_id, from_agent_id, to_agent_id, message_type, claim_status, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [uid(), taskId, fromAgentId, toAgentId, messageType, claimStatus, JSON.stringify(payload), nowIso()],
+    );
   }
 }

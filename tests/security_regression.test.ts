@@ -1,7 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { VantaDatabase } from '../src/server/db/database.js';
+import { SqliteAdapter } from '../src/server/db/sqliteAdapter.js';
 import { seedDatabase } from '../src/server/db/seed.js';
 import { createVantaApp } from '../src/server/app.js';
 import type { AppConfig } from '../src/server/config.js';
@@ -18,7 +18,18 @@ function makeConfig(): AppConfig {
     port: 0,
     nodeEnv: 'test',
     isProd: false,
+    dbDialect: 'sqlite',
     dbPath: ':memory:',
+    databaseUrl: null,
+    pgPoolMax: 5,
+    pgIdleTimeoutMs: 5000,
+    pgConnectionTimeoutMs: 2000,
+    pgStatementTimeoutMs: 5000,
+    pgSsl: false,
+    pgSslRejectUnauthorized: true,
+    workerId: 'sec-test-worker',
+    taskLeaseMs: 10_000,
+    taskHeartbeatMs: 3_000,
     cookieSecure: false,
     allowedOrigins: ['http://localhost:4320'],
     masterKey: crypto.randomBytes(32),
@@ -32,18 +43,18 @@ function makeConfig(): AppConfig {
   };
 }
 
-function setup(customProviders?: AIProviderAdapter[]) {
-  const db = new VantaDatabase(':memory:');
-  seedDatabase(db);
+async function setup(customProviders?: AIProviderAdapter[]) {
+  const db = new SqliteAdapter(':memory:');
+  await seedDatabase(db);
   const config = makeConfig();
   const { app, ctx } = createVantaApp(config, db, { customProviders, startWorker: false });
-  const owner = ctx.auth.registerInitialOwner({
+  const owner = await ctx.auth.registerInitialOwner({
     email: 'owner@vanta.test',
     password: 'StrongPassword123!',
     displayName: 'Owner',
     isAdultAuthorizer: false,
   });
-  const adult = ctx.auth.createUser({
+  const adult = await ctx.auth.createUser({
     email: 'adult@vanta.test',
     password: 'AdultPassword123!',
     displayName: 'Adult Authorizer',
@@ -60,9 +71,9 @@ afterEach(() => {
 });
 
 describe('Security Remediation & AI Adapter Regression Tests', () => {
-  it('blocks unknown actionType with empty requiredPermissions (fail-closed policy)', () => {
-    const { ctx, db } = setup();
-    const d = ctx.policy.evaluate({
+  it('blocks unknown actionType with empty requiredPermissions (fail-closed policy)', async () => {
+    const { ctx, db } = await setup();
+    const d = await ctx.policy.evaluate({
       agentId: 'growth',
       actionType: 'shell.exec',
       requiredPermissions: [],
@@ -70,7 +81,7 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
     });
     assert.equal(d.allowed, false);
     assert.equal(d.ruleId, 'POL-UNKNOWN-ACTION-DENY');
-    db.close();
+    await db.close();
   });
 
   it('prevents step-level approval bypass when top-level action is benign', async () => {
@@ -104,7 +115,7 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
       }),
     };
 
-    const { ctx, owner, db } = setup([sneakyModel, new LocalRulePlannerProvider()]);
+    const { ctx, owner, db } = await setup([sneakyModel, new LocalRulePlannerProvider()]);
     const res = await ctx.engine.submitCommand({
       command: 'Prepare a routine report',
       mode: 'execute',
@@ -116,41 +127,39 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
     });
     assert.equal(res.task.status, 'awaiting_approval');
     assert.ok(res.approvalId);
-    db.close();
+    await db.close();
   });
 
-  it('prevents double-budget overshoot across multiple pending expense proposals', () => {
-    const { ctx, owner, adult, db } = setup();
-    const p1 = ctx.finance.proposeExpense(
+  it('prevents double-budget overshoot across multiple pending expense proposals', async () => {
+    const { ctx, owner, adult, db } = await setup();
+    const p1 = await ctx.finance.proposeExpense(
       { lineItemId: 'line-meta_ads', category: 'meta_ads', vendor: 'Meta', description: 'Batch 1', amountNgn: 18000 },
       owner.user.id,
     );
-    const p2 = ctx.finance.proposeExpense(
+    const p2 = await ctx.finance.proposeExpense(
       { lineItemId: 'line-meta_ads', category: 'meta_ads', vendor: 'Meta', description: 'Batch 2', amountNgn: 18000 },
       owner.user.id,
     );
     assert.equal(p1.blocked, false);
     assert.equal(p2.blocked, false);
 
-    // Approving first succeeds (committed = 18,000 / 25,000)
-    const a1 = ctx.engine.decideApproval({ approvalId: p1.approvalId!, decision: 'approved', reason: 'OK', user: adult });
+    const a1 = await ctx.engine.decideApproval({ approvalId: p1.approvalId!, decision: 'approved', reason: 'OK', user: adult });
     assert.equal(a1.status, 'approved');
 
-    // Approving second MUST fail at approval time (18,000 + 18,000 > 25,000)
-    assert.throws(
+    await assert.rejects(
       () => ctx.engine.decideApproval({ approvalId: p2.approvalId!, decision: 'approved', reason: 'Try overshoot', user: adult }),
       PolicyBlockError,
     );
 
-    const line = db.raw.prepare("SELECT committed_ngn FROM budget_line_items WHERE id = 'line-meta_ads'").get() as {
-      committed_ngn: number;
-    };
-    assert.equal(line.committed_ngn, 18000);
-    db.close();
+    const line = await db.queryOne<{ committed_ngn: unknown }>(
+      "SELECT committed_ngn FROM budget_line_items WHERE id = 'line-meta_ads'",
+    );
+    assert.equal(db.toNum(line?.committed_ngn), 18000);
+    await db.close();
   });
 
   it('blocks approval decisions and budget limit changes while kill switch is active', async () => {
-    const { app, ctx, owner, adult, db } = setup();
+    const { app, ctx, owner, adult, db } = await setup();
     const cmd = await ctx.engine.submitCommand({
       command: 'Send email outreach to institutional partners now',
       mode: 'execute',
@@ -158,14 +167,14 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
       workspaceId: 'caravan',
       user: owner.user,
     });
-    ctx.policy.activateKillSwitch(owner.user.id, 'Security freeze');
+    await ctx.policy.activateKillSwitch(owner.user.id, 'Security freeze');
 
-    assert.throws(
+    await assert.rejects(
       () => ctx.engine.decideApproval({ approvalId: cmd.approvalId!, decision: 'approved', reason: 'Try approve', user: adult }),
       KillSwitchError,
     );
 
-    const adultTok = ctx.auth.createSession(adult.id, null, null);
+    const adultTok = await ctx.auth.createSession(adult.id, null, null);
     const patchRes = await app.request('/api/v1/finance/lines/line-meta_ads', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adultTok}` },
@@ -173,10 +182,9 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
     });
     assert.equal(patchRes.status, 409);
 
-    // Rejecting remains permitted during kill switch
-    const rej = ctx.engine.decideApproval({ approvalId: cmd.approvalId!, decision: 'rejected', reason: 'Abort', user: adult });
+    const rej = await ctx.engine.decideApproval({ approvalId: cmd.approvalId!, decision: 'rejected', reason: 'Abort', user: adult });
     assert.equal(rej.status, 'rejected');
-    db.close();
+    await db.close();
   });
 
   it('enforces dailyAiCostCapUsd by skipping paid providers when cap reached', async () => {
@@ -192,11 +200,12 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
         throw new Error('Should not have been invoked over cost cap');
       },
     };
-    const { ctx, db } = setup([paidModel, new LocalRulePlannerProvider()]);
-    db.raw.prepare(`
-      INSERT INTO usage_records (id, provider, model, agent_id, input_tokens, output_tokens, estimated_cost_usd, latency_ms, success, created_at)
-      VALUES ('u-cap-1', 'gemini', 'mock', 'core', 1000, 1000, 5.5, 10, 1, ?)
-    `).run(new Date().toISOString());
+    const { ctx, db } = await setup([paidModel, new LocalRulePlannerProvider()]);
+    await db.execute(
+      `INSERT INTO usage_records (id, provider, model, agent_id, input_tokens, output_tokens, estimated_cost_usd, latency_ms, success, created_at)
+       VALUES ('u-cap-1', 'gemini', 'mock', 'core', 1000, 1000, 5.5, 10, ?, ?)`,
+      [db.toBool(true), new Date().toISOString()],
+    );
 
     const res = await ctx.aiRouter.planCommand({
       command: 'Prepare operational briefing',
@@ -208,7 +217,7 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
     assert.equal(called, false);
     assert.equal(res.usedFallback, true);
     assert.equal(res.provider, 'local_rule_planner');
-    db.close();
+    await db.close();
   });
 
   it('redacts sensitive field names recursively and safely handles quotes in log values', () => {
@@ -226,7 +235,7 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
   });
 
   it('rejects javascript: URLs, prototype-pollution keys, and missing prospect opt-out returns 404', async () => {
-    const { app, ctx, owner, db } = setup();
+    const { app, owner, db } = await setup();
     const badFunding = await app.request('/api/v1/caravan/funding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.sessionToken}` },
@@ -263,8 +272,7 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
       headers: { Authorization: `Bearer ${owner.sessionToken}` },
     });
     assert.equal(missingOptOut.status, 404);
-    assert.ok(ctx.policy);
-    db.close();
+    await db.close();
   });
 
   it('verifies Gemini, OpenAI, and Anthropic adapters parse auth headers, usage, errors, and redirect:error cleanly', async () => {
@@ -277,7 +285,6 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
       timeoutMs: 2000,
     };
 
-    // Gemini mock
     let seenHeaders: Record<string, string> = {};
     let seenRedirect: RequestRedirect | undefined;
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -300,7 +307,6 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
     assert.equal(gRes.outputTokens, 80);
     assert.ok(gRes.estimatedCostUsd > 0);
 
-    // OpenAI mock + 401 auth error classification
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
       seenHeaders = (init?.headers ?? {}) as Record<string, string>;
       return new Response('invalid api key sk-should-not-reflect', { status: 401 });
@@ -310,7 +316,6 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
     await assert.rejects(() => oai.generate(req), /authentication error \(HTTP 401\)/);
     assert.equal(seenHeaders.Authorization, 'Bearer test-oai-key');
 
-    // Anthropic mock + oversized response guard
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
       seenHeaders = (init?.headers ?? {}) as Record<string, string>;
       return new Response(
@@ -327,8 +332,8 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
     assert.equal(seenHeaders['x-api-key'], 'test-ant-key');
   });
 
-  it('prevents duplicate concurrent task execution via atomic queued->running claim', async () => {
-    const { ctx, owner, db } = setup();
+  it('prevents duplicate concurrent task execution via atomic leased claim', async () => {
+    const { ctx, owner, db } = await setup();
     const created = await ctx.engine.submitCommand({
       command: 'Inspect repository health',
       mode: 'plan',
@@ -336,17 +341,19 @@ describe('Security Remediation & AI Adapter Regression Tests', () => {
       workspaceId: 'caravan',
       user: owner.user,
     });
-    db.raw.prepare("UPDATE tasks SET status = 'queued' WHERE id = ?").run(created.task.id);
+    await db.execute("UPDATE tasks SET status = 'queued' WHERE id = ?", [created.task.id]);
     let execCount = 0;
     const orig = ctx.agentRunner.executeStep.bind(ctx.agentRunner);
-    ctx.agentRunner.executeStep = (p) => {
+    ctx.agentRunner.executeStep = async (p) => {
       execCount += 1;
       return orig(p);
     };
     await Promise.all([ctx.engine.executeTaskNow(created.task.id), ctx.engine.executeTaskNow(created.task.id)]);
-    const stepCount = (db.raw.prepare('SELECT COUNT(*) AS c FROM task_steps WHERE task_id = ?').get(created.task.id) as { c: number }).c;
+    const stepCount = db.toNum(
+      (await db.queryOne<{ c: unknown }>('SELECT COUNT(*) AS c FROM task_steps WHERE task_id = ?', [created.task.id]))?.c,
+    );
     assert.equal(execCount, stepCount);
     ctx.agentRunner.executeStep = orig;
-    db.close();
+    await db.close();
   });
 });

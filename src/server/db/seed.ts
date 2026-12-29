@@ -1,5 +1,5 @@
-import type { VantaDatabase } from './database.js';
-import { nowIso, uid } from './database.js';
+import type { DatabaseAdapter } from './types.js';
+import { nowIso, uid } from './types.js';
 import { AGENT_DEFINITIONS } from '../agents/definitions.js';
 import { CARAVAN_FUNDING_CATEGORIES, INITIAL_BUDGET_ALLOCATION_NGN } from '../../shared/types.js';
 
@@ -90,7 +90,7 @@ const INTEGRATION_SEEDS = [
     category: 'Database',
     description: 'Managed PostgreSQL, pgvector, and RLS-backed cloud persistence target.',
     supportedActions: ['health_check', 'apply_versioned_migrations', 'read_metrics'],
-    unsupportedNotes: 'Production SQL migration is prepared at db/migrations/postgres/0001_initial_schema.sql. Awaiting DATABASE_URL and project keys.',
+    unsupportedNotes: 'PostgreSQL migrations 0001 & 0002 ready under db/migrations/postgres/. Awaiting Supabase project credentials.',
     requiresOAuth: false,
     capabilityStatus: 'awaiting_configuration',
   },
@@ -126,25 +126,29 @@ const INTEGRATION_SEEDS = [
   },
 ];
 
-export function seedDatabase(db: VantaDatabase): void {
+export async function seedDatabase(db: DatabaseAdapter): Promise<void> {
   const ts = nowIso();
 
-  // Kill switch singleton
-  db.raw.prepare(`
-    INSERT OR IGNORE INTO kill_switch_state (id, active, reason, activated_by, activated_at)
-    VALUES (1, 0, NULL, NULL, NULL)
-  `).run();
+  // Kill switch singleton (portable ON CONFLICT DO NOTHING)
+  await db.execute(
+    `INSERT INTO kill_switch_state (id, active, reason, activated_by, activated_at)
+     VALUES (1, ?, NULL, NULL, NULL)
+     ON CONFLICT (id) DO NOTHING`,
+    [db.toBool(false)],
+  );
 
   // Organisation & CARAVAN Workspace
-  db.raw.prepare(`
-    INSERT OR IGNORE INTO organisations (id, name, status, description, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(
-    'org-caravan',
-    'CARAVAN',
-    'pre_launch',
-    'Primary business operated by VANTA — funding discovery and access platform in development and pre-launch readiness.',
-    ts,
+  await db.execute(
+    `INSERT INTO organisations (id, name, status, description, created_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      'org-caravan',
+      'CARAVAN',
+      'pre_launch',
+      'Primary business operated by VANTA — funding discovery and access platform in development and pre-launch readiness.',
+      ts,
+    ],
   );
 
   const launchReadiness = [
@@ -163,135 +167,148 @@ export function seedDatabase(db: VantaDatabase): void {
     { id: 'obj-4', title: 'Connect production backend, database, and AI provider keys', status: 'awaiting_configuration' },
   ];
 
-  db.raw.prepare(`
-    INSERT OR IGNORE INTO business_workspaces (
-      id, organisation_id, name, lifecycle_stage, billing_enabled, summary,
-      target_audiences_json, funding_categories_json, objectives_json,
-      revenue_model_proposal, launch_readiness_json, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    'caravan',
-    'org-caravan',
-    'CARAVAN',
-    'pre_launch',
-    0,
-    'CARAVAN is a funding discovery and access platform connecting applicants with opportunities across grants, loans, equity investment, scholarships, fellowships, competitions, procurement, accelerators, research funding, development programmes, and guarantees/subsidies. Currently in development and pre-launch readiness. Billing is disabled.',
-    JSON.stringify([
-      'Early-stage founders and SMEs',
-      'Students and academic researchers',
-      'Nonprofits, NGOs, and social enterprises',
-      'Creative practitioners and innovators',
-      'Institutional partners and funding providers',
-    ]),
-    JSON.stringify(CARAVAN_FUNDING_CATEGORIES),
-    JSON.stringify(objectives),
-    'Pre-launch proposal (not active): freemium funding discovery with potential institutional partnerships and premium workspace tools. No active payment processing or revenue.',
-    JSON.stringify(launchReadiness),
-    ts,
+  await db.execute(
+    `INSERT INTO business_workspaces (
+       id, organisation_id, name, lifecycle_stage, billing_enabled, summary,
+       target_audiences_json, funding_categories_json, objectives_json,
+       revenue_model_proposal, launch_readiness_json, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      'caravan',
+      'org-caravan',
+      'CARAVAN',
+      'pre_launch',
+      db.toBool(false),
+      'CARAVAN is a funding discovery and access platform connecting applicants with opportunities across grants, loans, equity investment, scholarships, fellowships, competitions, procurement, accelerators, research funding, development programmes, and guarantees/subsidies. Currently in development and pre-launch readiness. Billing is disabled.',
+      JSON.stringify([
+        'Early-stage founders and SMEs',
+        'Students and academic researchers',
+        'Nonprofits, NGOs, and social enterprises',
+        'Creative practitioners and innovators',
+        'Institutional partners and funding providers',
+      ]),
+      JSON.stringify(CARAVAN_FUNDING_CATEGORIES),
+      JSON.stringify(objectives),
+      'Pre-launch proposal (not active): freemium funding discovery with potential institutional partnerships and premium workspace tools. No active payment processing or revenue.',
+      JSON.stringify(launchReadiness),
+      ts,
+    ],
   );
 
   // 8 Specialist Agents + Permissions
-  const upsertAgent = db.raw.prepare(`
-    INSERT INTO agents (
-      id, name, role_title, description, status, instructions,
-      allowed_tools_json, denied_actions_json, max_concurrent_tasks,
-      daily_cost_limit_ngn, updated_at
-    ) VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      name = excluded.name,
-      role_title = excluded.role_title,
-      description = excluded.description,
-      instructions = excluded.instructions,
-      allowed_tools_json = excluded.allowed_tools_json,
-      denied_actions_json = excluded.denied_actions_json,
-      max_concurrent_tasks = excluded.max_concurrent_tasks,
-      updated_at = excluded.updated_at
-  `);
-
-  const insertPerm = db.raw.prepare(`
-    INSERT OR IGNORE INTO agent_permissions (id, agent_id, permission, effect, requires_adult_authorizer)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-
   for (const agent of AGENT_DEFINITIONS) {
-    upsertAgent.run(
-      agent.id,
-      agent.name,
-      agent.roleTitle,
-      agent.description,
-      agent.instructions,
-      JSON.stringify(agent.allowedTools),
-      JSON.stringify(agent.deniedActions),
-      agent.maxConcurrentTasks,
-      agent.dailyCostLimitNgn,
-      ts,
-    );
-    for (const perm of agent.permissions) {
-      insertPerm.run(
-        `${agent.id}:${perm.permission}`,
+    await db.execute(
+      `INSERT INTO agents (
+         id, name, role_title, description, status, instructions,
+         allowed_tools_json, denied_actions_json, max_concurrent_tasks,
+         daily_cost_limit_ngn, updated_at
+       ) VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         role_title = EXCLUDED.role_title,
+         description = EXCLUDED.description,
+         instructions = EXCLUDED.instructions,
+         allowed_tools_json = EXCLUDED.allowed_tools_json,
+         denied_actions_json = EXCLUDED.denied_actions_json,
+         max_concurrent_tasks = EXCLUDED.max_concurrent_tasks,
+         updated_at = EXCLUDED.updated_at`,
+      [
         agent.id,
-        perm.permission,
-        perm.effect,
-        perm.requiresAdultAuthorizer ? 1 : 0,
-      );
+        agent.name,
+        agent.roleTitle,
+        agent.description,
+        agent.instructions,
+        JSON.stringify(agent.allowedTools),
+        JSON.stringify(agent.deniedActions),
+        agent.maxConcurrentTasks,
+        agent.dailyCostLimitNgn,
+        ts,
+      ],
+    );
+
+    for (const perm of agent.permissions) {
+      if (db.dialect === 'postgres') {
+        await db.execute(
+          `INSERT INTO agent_permissions (agent_id, permission, effect, requires_adult_authorizer)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT (agent_id, permission) DO NOTHING`,
+          [agent.id, perm.permission, perm.effect, db.toBool(Boolean(perm.requiresAdultAuthorizer))],
+        );
+      } else {
+        await db.execute(
+          `INSERT INTO agent_permissions (id, agent_id, permission, effect, requires_adult_authorizer)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (agent_id, permission) DO NOTHING`,
+          [
+            `${agent.id}:${perm.permission}`,
+            agent.id,
+            perm.permission,
+            perm.effect,
+            db.toBool(Boolean(perm.requiresAdultAuthorizer)),
+          ],
+        );
+      }
     }
   }
 
-  // 12 Integrations (honest initial states)
-  const insertIntegration = db.raw.prepare(`
-    INSERT OR IGNORE INTO integrations (
-      id, name, category, description, connection_status, auth_status,
-      capability_status, health_status, supported_actions_json, unsupported_notes,
-      granted_permissions_json, requires_oauth, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
-  `);
-
+  // 12 Integrations
   for (const intg of INTEGRATION_SEEDS) {
     const isLocalGit = intg.id === 'github';
-    insertIntegration.run(
-      intg.id,
-      intg.name,
-      intg.category,
-      intg.description,
-      isLocalGit ? 'connected' : 'disconnected',
-      isLocalGit ? 'not_configured' : 'not_configured',
-      intg.capabilityStatus,
-      isLocalGit ? 'healthy' : 'unavailable',
-      JSON.stringify(intg.supportedActions),
-      intg.unsupportedNotes,
-      intg.requiresOAuth ? 1 : 0,
-      ts,
+    await db.execute(
+      `INSERT INTO integrations (
+         id, name, category, description, connection_status, auth_status,
+         capability_status, health_status, supported_actions_json, unsupported_notes,
+         granted_permissions_json, requires_oauth, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        intg.id,
+        intg.name,
+        intg.category,
+        intg.description,
+        isLocalGit ? 'connected' : 'disconnected',
+        'not_configured',
+        intg.capabilityStatus,
+        isLocalGit ? 'healthy' : 'unavailable',
+        JSON.stringify(intg.supportedActions),
+        intg.unsupportedNotes,
+        db.toBool(intg.requiresOAuth),
+        ts,
+      ],
     );
   }
 
-  // Initial ₦100,000 CARAVAN marketing budget proposal (NOT permission to spend!)
-  db.raw.prepare(`
-    INSERT OR IGNORE INTO budgets (id, workspace_id, name, currency, total_proposed_ngn, status, updated_at)
-    VALUES (?, ?, ?, 'NGN', 100000, 'proposal_only', ?)
-  `).run('budget-caravan-launch', 'caravan', 'CARAVAN Pre-Launch Marketing Budget Proposal', ts);
-
-  const insertLine = db.raw.prepare(`
-    INSERT OR IGNORE INTO budget_line_items (
-      id, budget_id, category, label, allocated_ngn, committed_ngn, actual_ngn,
-      alert_threshold_pct, is_reserve, notes
-    ) VALUES (?, ?, ?, ?, ?, 0, 0, 80, ?, ?)
-  `);
+  // Initial ₦100,000 CARAVAN marketing budget proposal
+  await db.execute(
+    `INSERT INTO budgets (id, workspace_id, name, currency, total_proposed_ngn, status, updated_at)
+     VALUES (?, ?, ?, 'NGN', 100000, 'proposal_only', ?)
+     ON CONFLICT (id) DO NOTHING`,
+    ['budget-caravan-launch', 'caravan', 'CARAVAN Pre-Launch Marketing Budget Proposal', ts],
+  );
 
   for (const item of INITIAL_BUDGET_ALLOCATION_NGN) {
-    insertLine.run(
-      `line-${item.category}`,
-      'budget-caravan-launch',
-      item.category,
-      item.label,
-      item.allocatedNgn,
-      item.isReserve ? 1 : 0,
-      'Proposed planning limit only — not authorization to spend.',
+    await db.execute(
+      `INSERT INTO budget_line_items (
+         id, budget_id, category, label, allocated_ngn, committed_ngn, actual_ngn,
+         alert_threshold_pct, is_reserve, notes
+       ) VALUES (?, ?, ?, ?, ?, 0, 0, 80, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        `line-${item.category}`,
+        'budget-caravan-launch',
+        item.category,
+        item.label,
+        item.allocatedNgn,
+        db.toBool(item.isReserve),
+        'Proposed planning limit only — not authorization to spend.',
+      ],
     );
   }
 
   // Seed strictly factual baseline CARAVAN memory records (once)
-  const memCount = db.raw.prepare('SELECT COUNT(*) AS cnt FROM memory_records').get() as { cnt: number };
-  if (memCount.cnt === 0) {
+  const memCount = await db.queryOne<{ cnt: number | string }>('SELECT COUNT(*) AS cnt FROM memory_records');
+  if (db.toNum(memCount?.cnt) === 0) {
     const baselineMemories = [
       {
         category: 'business',
@@ -338,33 +355,34 @@ export function seedDatabase(db: VantaDatabase): void {
       },
     ];
 
-    const insertMem = db.raw.prepare(`
-      INSERT INTO memory_records (
-        id, workspace_id, category, title, content, statement_type, source,
-        confidence, verification_status, permissions, review_at, expires_at,
-        tags_json, created_by, created_at, updated_at
-      ) VALUES (?, 'caravan', ?, ?, ?, ?, ?, ?, ?, 'agents_read', NULL, NULL, ?, 'system', ?, ?)
-    `);
-    const insertFts = db.raw.prepare(`
-      INSERT INTO memory_fts (memory_id, title, content, tags, source) VALUES (?, ?, ?, ?, ?)
-    `);
-
     for (const m of baselineMemories) {
       const id = uid();
-      insertMem.run(
-        id,
-        m.category,
-        m.title,
-        m.content,
-        m.statementType,
-        m.source,
-        m.confidence,
-        m.verificationStatus,
-        JSON.stringify(m.tags),
-        ts,
-        ts,
+      await db.execute(
+        `INSERT INTO memory_records (
+           id, workspace_id, category, title, content, statement_type, source,
+           confidence, verification_status, permissions, review_at, expires_at,
+           tags_json, created_by, created_at, updated_at
+         ) VALUES (?, 'caravan', ?, ?, ?, ?, ?, ?, ?, 'agents_read', NULL, NULL, ?, 'system', ?, ?)`,
+        [
+          id,
+          m.category,
+          m.title,
+          m.content,
+          m.statementType,
+          m.source,
+          m.confidence,
+          m.verificationStatus,
+          JSON.stringify(m.tags),
+          ts,
+          ts,
+        ],
       );
-      insertFts.run(id, m.title, m.content, m.tags.join(' '), m.source);
+      if (db.dialect === 'sqlite') {
+        await db.execute(
+          'INSERT INTO memory_fts (memory_id, title, content, tags, source) VALUES (?, ?, ?, ?, ?)',
+          [id, m.title, m.content, m.tags.join(' '), m.source],
+        );
+      }
     }
   }
 }
