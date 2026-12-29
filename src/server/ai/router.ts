@@ -90,12 +90,22 @@ export class AIRouter {
     workspaceId: string;
     mode: 'observe' | 'plan' | 'execute' | 'optimise' | 'escalate';
     timeoutMs?: number;
+    dailyAiCostCapUsd?: number;
   }): Promise<StructuredPlanResult> {
     const preferred = options.preferredProvider ?? 'local_rule_planner';
     const order: AIProviderId[] = [preferred];
     for (const candidate of ['gemini', 'openai', 'anthropic', 'local_rule_planner'] as AIProviderId[]) {
       if (!order.includes(candidate)) order.push(candidate);
     }
+
+    const cap = options.dailyAiCostCapUsd;
+    const todayPrefix = nowIso().slice(0, 10);
+    const dailySpendRow = this.db.raw.prepare(`
+      SELECT COALESCE(SUM(estimated_cost_usd), 0) AS spend
+      FROM usage_records
+      WHERE created_at LIKE ?
+    `).get(`${todayPrefix}%`) as { spend: number };
+    const overCostCap = typeof cap === 'number' && cap >= 0 && dailySpendRow.spend >= cap;
 
     const errors: string[] = [];
     for (let i = 0; i < order.length; i++) {
@@ -105,6 +115,10 @@ export class AIRouter {
         if (i === 0 && providerId !== 'local_rule_planner') {
           errors.push(`${providerId}: not configured`);
         }
+        continue;
+      }
+      if (overCostCap && providerId !== 'local_rule_planner') {
+        errors.push(`${providerId}: skipped because daily AI cost cap ($${cap?.toFixed(2)}) reached`);
         continue;
       }
 

@@ -53,6 +53,24 @@ const APPROVAL_REQUIRED_ACTIONS = new Set([
   'email.send_sensitive',
 ]);
 
+const ALLOWED_AUTONOMOUS_INTERNAL_ACTIONS = new Set([
+  'research.public',
+  'report.generate',
+  'memory.write',
+  'task.create_internal',
+  'prospect.manage_internal',
+  'email.draft',
+  'content.prepare',
+  'campaign.manage_draft',
+  'funding.record_unverified',
+  'repo.inspect_readonly',
+  'tests.run_approved',
+  'monitor.infrastructure',
+  'finance.read',
+  'support.classify',
+  'audit.read',
+]);
+
 export class PolicyEngine {
   constructor(private readonly db: VantaDatabase) {}
 
@@ -341,6 +359,18 @@ export class PolicyEngine {
           blockedByKillSwitch: false,
         };
       }
+    }
+
+    if (!ALLOWED_AUTONOMOUS_INTERNAL_ACTIONS.has(input.actionType)) {
+      return {
+        allowed: false,
+        requiresApproval: true,
+        requiresAdultAuthorizer: true,
+        riskTier: 'critical',
+        reason: `Unrecognized action type '${input.actionType}' is denied by default fail-closed policy.`,
+        ruleId: 'POL-UNKNOWN-ACTION-DENY',
+        blockedByKillSwitch: false,
+      };
     }
 
     return {

@@ -46,16 +46,35 @@ export function csrfOriginMiddleware(allowedOrigins: string[]): MiddlewareHandle
   };
 }
 
-export function rateLimitMiddleware(maxPerWindow = 120, windowMs = 60_000): MiddlewareHandler {
+export function rateLimitMiddleware(maxPerWindow = 120, windowMs = 60_000, trustProxy = false): MiddlewareHandler {
   const buckets = new Map<string, { count: number; resetAt: number }>();
+  const MAX_BUCKETS = 10_000;
+  let lastPrune = Date.now();
+
   return async (c, next) => {
-    const ip =
-      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
-      c.req.header('x-real-ip') ||
-      'local';
+    const now = Date.now();
+    if (now - lastPrune > windowMs || buckets.size > MAX_BUCKETS) {
+      for (const [k, b] of buckets) {
+        if (b.resetAt <= now) buckets.delete(k);
+      }
+      if (buckets.size > MAX_BUCKETS) {
+        // Evict oldest entries to bound memory strictly
+        const overflow = buckets.size - MAX_BUCKETS;
+        let removed = 0;
+        for (const k of buckets.keys()) {
+          buckets.delete(k);
+          removed += 1;
+          if (removed >= overflow) break;
+        }
+      }
+      lastPrune = now;
+    }
+
+    const ip = trustProxy
+      ? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || c.req.header('x-real-ip') || 'local'
+      : 'local';
     const key = `${ip}:${c.req.path.startsWith('/api/v1/auth') ? 'auth' : 'api'}`;
     const limit = key.endsWith(':auth') ? Math.min(30, maxPerWindow) : maxPerWindow;
-    const now = Date.now();
     let bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       bucket = { count: 0, resetAt: now + windowMs };

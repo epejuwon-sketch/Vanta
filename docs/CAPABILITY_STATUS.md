@@ -22,3 +22,5 @@ Every capability is labelled strictly by its actual verified state.
 | Gmail, WhatsApp Business, Google Calendar, Metricool, Meta Ads, Google Ads, CARAVAN Backend, Cloudflare, Supabase, Vercel | **Awaiting configuration** | Honest capability descriptors + AES-256-GCM encrypted vault ready. Zero fabricated connections. |
 | Isolated Browser Automation | **Planned** | No isolated headless browser worker runtime attached. |
 | Live CARAVAN Analytics & Billing | **Unavailable** | CARAVAN is pre-launch with billing disabled. |
+| Production Dependency Audit (`npm audit`) | **Operational** | `0 vulnerabilities` (`@hono/node-server@2.2.0`, `zod@4.6.7`). See `docs/SECURITY_REVIEW_v0.1.md`. |
+

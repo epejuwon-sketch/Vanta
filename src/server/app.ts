@@ -23,7 +23,7 @@ import { AIRouter } from './ai/router.js';
 import type { AIProviderAdapter } from './ai/providerTypes.js';
 import { IntegrationsVault } from './integrations/vault.js';
 import { AgentRunner } from './agents/runner.js';
-import { AutonomyEngine } from './engine/autonomyEngine.js';
+import { AutonomyEngine, KillSwitchError, PolicyBlockError } from './engine/autonomyEngine.js';
 import { MemoryService } from './memory/memoryService.js';
 import { FinanceService } from './finance/financeService.js';
 import { recordAuditEvent } from './audit.js';
@@ -36,6 +36,7 @@ import {
   CreateFundingOpportunitySchema,
   CreateMemorySchema,
   CreateProspectSchema,
+  IngestDocumentSchema,
   KillSwitchSchema,
   LoginSchema,
   MemoryCategorySchema,
@@ -81,7 +82,7 @@ export function createVantaApp(
   const app = new Hono<AppEnv>();
 
   app.use('*', securityHeadersMiddleware());
-  app.use('/api/*', rateLimitMiddleware(180, 60_000));
+  app.use('/api/*', rateLimitMiddleware(180, 60_000, config.trustProxy));
   app.use('/api/*', csrfOriginMiddleware(config.allowedOrigins));
 
   // Public minimal health probe
@@ -144,7 +145,7 @@ export function createVantaApp(
         email: body.email,
         password: body.password,
         userAgent: c.req.header('user-agent') ?? null,
-        ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+        ipAddress: config.trustProxy ? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null : null,
       });
       setCookie(c, SESSION_COOKIE_NAME, sessionToken, {
         httpOnly: true,
@@ -256,6 +257,7 @@ export function createVantaApp(
         preferredModel: settings.preferredModel as string,
         temperature: settings.temperature as number,
         maxTokens: settings.maxTokens as number,
+        dailyAiCostCapUsd: settings.dailyAiCostCapUsd as number,
       });
       return c.json(result, result.duplicate ? 200 : 201);
     } catch (err) {
@@ -458,9 +460,12 @@ export function createVantaApp(
 
   api.patch('/caravan/prospects/:id/opt-out', requireRole(['owner', 'adult_authorizer', 'operator']), (c) => {
     const id = c.req.param('id');
-    db.raw.prepare(
+    const result = db.raw.prepare(
       "UPDATE prospects SET opted_out = 1, status = 'opted_out', updated_at = ? WHERE id = ?",
     ).run(nowIso(), id);
+    if (result.changes === 0) {
+      return c.json({ error: 'Prospect not found.' }, 404);
+    }
     recordAuditEvent(db, {
       actorId: c.get('user').id,
       actorType: 'user',
@@ -571,10 +576,7 @@ export function createVantaApp(
 
   api.post('/memory/documents', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
     try {
-      const body = (await c.req.json()) as { title?: string; sourceUrl?: string; content?: string };
-      if (!body.title || !body.content) {
-        return c.json({ error: 'title and content are required.' }, 400);
-      }
+      const body = IngestDocumentSchema.parse(await c.req.json());
       const res = memory.ingestUntrustedDocument({
         title: body.title,
         sourceUrl: body.sourceUrl ?? null,
@@ -637,6 +639,9 @@ export function createVantaApp(
 
   api.patch('/finance/lines/:id', async (c) => {
     try {
+      if (policy.getKillSwitchState().active) {
+        return c.json({ error: 'Budget limits cannot be modified while global emergency kill switch is active.' }, 409);
+      }
       const user = c.get('user');
       const body = UpdateBudgetLineSchema.parse(await c.req.json());
       const line = finance.updateLineItem(c.req.param('id'), body, user.id, user.isAdultAuthorizer);
@@ -690,8 +695,11 @@ export function createVantaApp(
       });
       return c.json({ approval });
     } catch (err) {
+      if (err instanceof KillSwitchError || err instanceof PolicyBlockError) {
+        return c.json({ error: err.message }, 409);
+      }
       const msg = (err as Error).message;
-      return c.json({ error: msg }, msg.includes('authorized adult') ? 403 : 400);
+      return c.json({ error: msg }, msg.includes('authorized adult') ? 403 : msg.includes('already been') || msg.includes('conflicted') ? 409 : 400);
     }
   });
 

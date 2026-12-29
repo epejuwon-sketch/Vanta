@@ -1,14 +1,15 @@
-import { redactSecrets } from './crypto.js';
+import { redactObject } from './crypto.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 export function logEvent(level: LogLevel, event: string, data?: Record<string, unknown>): void {
   if (process.env.NODE_ENV === 'test' && level !== 'error') return;
+  const safeData = data ? (redactObject(data) as Record<string, unknown>) : undefined;
   const payload = {
     ts: new Date().toISOString(),
     level,
     event,
-    ...(data ? JSON.parse(redactSecrets(JSON.stringify(data))) : {}),
+    ...(safeData ?? {}),
   };
   const line = JSON.stringify(payload);
   if (level === 'error') {

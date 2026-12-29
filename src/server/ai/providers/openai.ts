@@ -40,11 +40,20 @@ export class OpenAIProvider implements AIProviderAdapter {
             { role: 'user', content: request.userPrompt },
           ],
         }),
+        redirect: 'error',
         signal: controller.signal,
       });
 
       if (!res.ok) {
-        throw new Error(`OpenAI API returned HTTP ${res.status}`);
+        const cls =
+          res.status === 401 || res.status === 403
+            ? 'authentication error'
+            : res.status === 429
+              ? 'rate limit exceeded'
+              : res.status >= 500
+                ? 'upstream outage'
+                : 'request error';
+        throw new Error(`OpenAI API ${cls} (HTTP ${res.status})`);
       }
 
       const data = (await res.json()) as {
@@ -53,6 +62,7 @@ export class OpenAIProvider implements AIProviderAdapter {
       };
       const rawText = data.choices?.[0]?.message?.content ?? '';
       if (!rawText) throw new Error('OpenAI returned empty completion content.');
+      if (rawText.length > 65_536) throw new Error('OpenAI response exceeded maximum safe size (64 KiB).');
 
       const inputTokens = data.usage?.prompt_tokens ?? 0;
       const outputTokens = data.usage?.completion_tokens ?? 0;

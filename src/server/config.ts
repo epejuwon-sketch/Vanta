@@ -24,9 +24,10 @@ export interface AppConfig {
   };
   postgresConfigured: boolean;
   supabaseConfigured: boolean;
+  trustProxy: boolean;
 }
 
-function loadMasterKey(): { key: Buffer; ephemeral: boolean } {
+function loadMasterKey(isProd: boolean): { key: Buffer; ephemeral: boolean } {
   const raw = process.env.VANTA_MASTER_KEY?.trim();
   if (raw) {
     if (/^[0-9a-fA-F]{64}$/.test(raw)) {
@@ -35,6 +36,11 @@ function loadMasterKey(): { key: Buffer; ephemeral: boolean } {
     // Derive a deterministic 32-byte key from supplied string
     const derived = crypto.createHash('sha256').update(raw, 'utf8').digest();
     return { key: derived, ephemeral: false };
+  }
+  if (isProd && process.env.VANTA_ALLOW_EPHEMERAL_KEY !== 'true') {
+    throw new Error(
+      'FATAL: VANTA_MASTER_KEY must be set in production (32-byte hex string). Set VANTA_ALLOW_EPHEMERAL_KEY=true only for isolated local staging.',
+    );
   }
   // Ephemeral key for zero-credential local dev ONLY — never hardcoded
   const ephemeralPath = path.resolve(process.cwd(), 'data', '.dev-master.key');
@@ -70,7 +76,7 @@ export function loadConfig(): AppConfig {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const { key, ephemeral } = loadMasterKey();
+  const { key, ephemeral } = loadMasterKey(isProd);
   const cookieSecure = process.env.VANTA_COOKIE_SECURE === 'true' || (isProd && process.env.VANTA_COOKIE_SECURE !== 'false');
 
   return {
@@ -95,5 +101,6 @@ export function loadConfig(): AppConfig {
     },
     postgresConfigured: Boolean(process.env.DATABASE_URL?.trim()),
     supabaseConfigured: Boolean(process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()),
+    trustProxy: process.env.TRUST_PROXY === 'true',
   };
 }

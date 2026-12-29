@@ -38,11 +38,20 @@ export class AnthropicProvider implements AIProviderAdapter {
           system: request.systemPrompt,
           messages: [{ role: 'user', content: request.userPrompt }],
         }),
+        redirect: 'error',
         signal: controller.signal,
       });
 
       if (!res.ok) {
-        throw new Error(`Anthropic API returned HTTP ${res.status}`);
+        const cls =
+          res.status === 401 || res.status === 403
+            ? 'authentication error'
+            : res.status === 429
+              ? 'rate limit exceeded'
+              : res.status >= 500
+                ? 'upstream outage'
+                : 'request error';
+        throw new Error(`Anthropic API ${cls} (HTTP ${res.status})`);
       }
 
       const data = (await res.json()) as {
@@ -51,6 +60,7 @@ export class AnthropicProvider implements AIProviderAdapter {
       };
       const rawText = data.content?.find((c) => c.type === 'text')?.text ?? '';
       if (!rawText) throw new Error('Anthropic returned empty completion content.');
+      if (rawText.length > 65_536) throw new Error('Anthropic response exceeded maximum safe size (64 KiB).');
 
       const inputTokens = data.usage?.input_tokens ?? 0;
       const outputTokens = data.usage?.output_tokens ?? 0;

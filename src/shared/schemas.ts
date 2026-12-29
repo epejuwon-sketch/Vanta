@@ -1,5 +1,23 @@
 import { z } from 'zod';
 
+const HttpUrlSchema = z
+  .string()
+  .url()
+  .max(2048)
+  .refine(
+    (val) => {
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'Only http:// and https:// URLs are permitted.' },
+  );
+
+const OptionalHttpUrlSchema = HttpUrlSchema.or(z.literal('')).optional().default('');
+
 export const AgentIdSchema = z.enum([
   'growth',
   'sales',
@@ -59,15 +77,21 @@ export const CreateMemorySchema = z.object({
   content: z.string().min(3).max(10000),
   statementType: StatementTypeSchema.default('fact'),
   source: z.string().min(2).max(300),
-  confidence: z.number().min(0).max(1).default(0.7),
+  confidence: z.number().finite().min(0).max(1).default(0.7),
   verificationStatus: MemoryVerificationSchema.default('unverified'),
   permissions: z.enum(['owner_only', 'workspace', 'agents_read']).default('workspace'),
-  reviewAt: z.string().nullable().optional(),
-  expiresAt: z.string().nullable().optional(),
+  reviewAt: z.string().max(64).nullable().optional(),
+  expiresAt: z.string().max(64).nullable().optional(),
   tags: z.array(z.string().max(40)).max(15).optional().default([]),
 });
 
 export const UpdateMemorySchema = CreateMemorySchema.partial();
+
+export const IngestDocumentSchema = z.object({
+  title: z.string().min(2).max(200),
+  sourceUrl: HttpUrlSchema.nullable().optional(),
+  content: z.string().min(1).max(50_000),
+});
 
 export const CreateProspectSchema = z.object({
   organisation: z.string().min(2).max(160),
@@ -78,8 +102,8 @@ export const CreateProspectSchema = z.object({
     .enum(['identified', 'researched', 'draft_ready', 'contacted', 'replied', 'partnered', 'opted_out', 'closed'])
     .default('identified'),
   notes: z.string().max(2000).optional().default(''),
-  sourceUrl: z.string().url().or(z.literal('')).optional().default(''),
-  followUpDate: z.string().nullable().optional(),
+  sourceUrl: OptionalHttpUrlSchema,
+  followUpDate: z.string().max(64).nullable().optional(),
   optedOut: z.boolean().optional().default(false),
 });
 
@@ -87,10 +111,10 @@ export const CreateFundingOpportunitySchema = z.object({
   title: z.string().min(3).max(200),
   provider: z.string().min(2).max(160),
   category: z.string().min(2).max(80),
-  sourceUrl: z.string().url(),
+  sourceUrl: HttpUrlSchema,
   eligibility: z.string().min(3).max(2000),
   applicantCategories: z.array(z.string().max(60)).max(12).default([]),
-  deadline: z.string().nullable().optional(),
+  deadline: z.string().max(64).nullable().optional(),
   fundingAmount: z.string().max(120).optional().default('Unspecified'),
   verificationStatus: z.enum(['pending', 'verified', 'outdated', 'rejected']).default('pending'),
   evidenceNotes: z.string().max(2000).optional().default(''),
@@ -101,7 +125,7 @@ export const CreateCampaignItemSchema = z.object({
   channel: z.enum(['instagram', 'linkedin', 'x', 'facebook', 'youtube', 'blog', 'email', 'other']),
   contentType: z.enum(['educational', 'announcement', 'campaign', 'case_study', 'brief', 'video_script']),
   bodyDraft: z.string().max(8000).default(''),
-  scheduledFor: z.string().nullable().optional(),
+  scheduledFor: z.string().max(64).nullable().optional(),
   status: z.enum(['idea', 'draft', 'review', 'approved', 'scheduled', 'published', 'paused']).default('draft'),
 });
 
@@ -110,12 +134,12 @@ export const CreateExpenseSchema = z.object({
   category: z.string().min(2).max(80),
   vendor: z.string().min(2).max(160),
   description: z.string().min(3).max(1000),
-  amountNgn: z.number().positive().max(100_000_000),
+  amountNgn: z.number().finite().positive().max(100_000_000),
 });
 
 export const UpdateBudgetLineSchema = z.object({
-  allocatedNgn: z.number().min(0).max(100_000_000),
-  alertThresholdPct: z.number().min(1).max(100).optional(),
+  allocatedNgn: z.number().finite().min(0).max(100_000_000),
+  alertThresholdPct: z.number().finite().min(1).max(100).optional(),
   notes: z.string().max(500).optional(),
 });
 
@@ -132,16 +156,25 @@ export const KillSwitchSchema = z.object({
 export const UpdateSettingsSchema = z.object({
   preferredProvider: z.enum(['gemini', 'openai', 'anthropic', 'local_rule_planner']).optional(),
   preferredModel: z.string().max(120).optional(),
-  temperature: z.number().min(0).max(2).optional(),
+  temperature: z.number().finite().min(0).max(2).optional(),
   maxTokens: z.number().int().min(128).max(8192).optional(),
   globalAutonomyLevel: z.enum(['manual', 'assisted', 'supervised_autonomous']).optional(),
   voiceEnabled: z.boolean().optional(),
   notificationsEnabled: z.boolean().optional(),
-  dailyAiCostCapUsd: z.number().min(0).max(1000).optional(),
+  dailyAiCostCapUsd: z.number().finite().min(0).max(1000).optional(),
   reduceMotion: z.boolean().optional(),
 });
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export const ConnectIntegrationSchema = z.object({
-  credentials: z.record(z.string().min(1).max(100), z.string().min(1).max(4000)),
+  credentials: z
+    .record(z.string().min(1).max(100), z.string().min(1).max(4000))
+    .refine((obj) => Object.keys(obj).length > 0 && Object.keys(obj).length <= 20, {
+      message: 'Provide between 1 and 20 credential fields.',
+    })
+    .refine((obj) => Object.keys(obj).every((k) => !FORBIDDEN_OBJECT_KEYS.has(k)), {
+      message: 'Forbidden credential key name.',
+    }),
   permissions: z.array(z.string().max(100)).max(30).optional(),
 });

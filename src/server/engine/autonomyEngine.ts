@@ -154,6 +154,22 @@ function mapApproval(r: ApprovalRow): ApprovalRecord {
   };
 }
 
+export class PolicyBlockError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PolicyBlockError';
+  }
+}
+
+export class KillSwitchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'KillSwitchError';
+  }
+}
+
+const RISK_ORDER: Record<TaskRecord['riskTier'], number> = { low: 1, medium: 2, high: 3, critical: 4 };
+
 export class AutonomyEngine {
   private timer: NodeJS.Timeout | null = null;
   private isTicking = false;
@@ -200,6 +216,7 @@ export class AutonomyEngine {
     preferredModel?: string;
     temperature?: number;
     maxTokens?: number;
+    dailyAiCostCapUsd?: number;
   }): Promise<{
     task: TaskRecord;
     duplicate: boolean;
@@ -304,7 +321,7 @@ export class AutonomyEngine {
       };
     }
 
-    // Plan via AI router (respects fallback to honest deterministic planner)
+    // Plan via AI router (respects fallback to honest deterministic planner & daily AI cost cap)
     const planned = await this.aiRouter.planCommand({
       command: guard.sanitizedText,
       preferredProvider: params.preferredProvider,
@@ -313,18 +330,62 @@ export class AutonomyEngine {
       maxTokens: params.maxTokens,
       workspaceId: params.workspaceId,
       mode: params.mode,
+      dailyAiCostCapUsd: params.dailyAiCostCapUsd,
     });
 
     const plan = planned.plan;
 
     // Independent Policy Engine check OUTSIDE the AI model!
-    const policy = this.policyEngine.evaluate({
+    // Evaluate top-level plan AND EVERY SINGLE planned step; take the strictest decision.
+    const topDecision = this.policyEngine.evaluate({
       agentId: plan.primaryAgentId,
       actionType: plan.primaryActionType,
       requiredPermissions: plan.requiredPermissions,
       estimatedCostNgn: plan.estimatedCostNgn,
       actorId: params.user.id,
     });
+
+    let effectiveAllowed = topDecision.allowed;
+    let effectiveRequiresApproval = topDecision.requiresApproval;
+    let effectiveRequiresAdult = topDecision.requiresAdultAuthorizer;
+    let effectiveRiskTier: TaskRecord['riskTier'] = topDecision.riskTier;
+    let effectiveReason = topDecision.reason;
+    let effectiveRuleId = topDecision.ruleId;
+
+    for (const step of plan.steps) {
+      const sd = this.policyEngine.evaluate({
+        agentId: step.agentId,
+        actionType: step.actionType,
+        requiredPermissions: step.requiredPermissions,
+        estimatedCostNgn: step.estimatedCostNgn,
+        actorId: params.user.id,
+      });
+      if (RISK_ORDER[sd.riskTier] > RISK_ORDER[effectiveRiskTier]) {
+        effectiveRiskTier = sd.riskTier;
+      }
+      if (!sd.allowed) {
+        effectiveAllowed = false;
+        effectiveReason = sd.reason;
+        effectiveRuleId = sd.ruleId;
+        if (sd.requiresAdultAuthorizer) effectiveRequiresAdult = true;
+      } else if (sd.requiresApproval) {
+        effectiveRequiresApproval = true;
+        if (sd.requiresAdultAuthorizer) effectiveRequiresAdult = true;
+        if (!topDecision.requiresApproval) {
+          effectiveReason = sd.reason;
+          effectiveRuleId = sd.ruleId;
+        }
+      }
+    }
+
+    const policy = {
+      allowed: effectiveAllowed,
+      requiresApproval: effectiveRequiresApproval,
+      requiresAdultAuthorizer: effectiveRequiresAdult,
+      riskTier: effectiveRiskTier,
+      reason: effectiveReason,
+      ruleId: effectiveRuleId,
+    };
 
     let initialStatus: TaskStatus = 'queued';
     let errorMessage: string | null = null;
@@ -495,9 +556,14 @@ export class AutonomyEngine {
       return this.getTaskWithSteps(taskId)!;
     }
 
-    // Atomic claim check
+    // Atomic claim check — prevents duplicate concurrent execution across ticks/callers
     const ts = nowIso();
-    this.db.raw.prepare(`UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?`).run(ts, taskId);
+    const claim = this.db.raw.prepare(
+      "UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+    ).run(ts, taskId);
+    if (claim.changes === 0) {
+      return this.getTaskWithSteps(taskId)!;
+    }
     this.db.raw.prepare(`UPDATE agents SET status = 'active', updated_at = ? WHERE id = ?`).run(ts, task.assigned_agent_id);
 
     const steps = this.db.raw.prepare(
@@ -510,7 +576,7 @@ export class AutonomyEngine {
       for (const step of steps) {
         // Re-verify kill switch before each step
         if (this.policyEngine.getKillSwitchState().active) {
-          throw new Error('Halted mid-execution by global emergency kill switch.');
+          throw new KillSwitchError('Halted mid-execution by global emergency kill switch.');
         }
 
         const stepInput = JSON.parse(step.input_json || '{}') as {
@@ -519,7 +585,7 @@ export class AutonomyEngine {
           estimatedCostNgn?: number;
         };
 
-        // Re-evaluate policy independently before step execution (if not already approved)
+        // Re-evaluate policy independently before step execution — fail closed on denied OR approval-gated steps
         const stepDecision = this.policyEngine.evaluate({
           agentId: step.agent_id,
           actionType: step.action_type,
@@ -528,11 +594,11 @@ export class AutonomyEngine {
           actorId: `agent:${step.agent_id}`,
         });
 
-        if (!stepDecision.allowed) {
+        if (!stepDecision.allowed || stepDecision.requiresApproval) {
           this.db.raw.prepare(
             "UPDATE task_steps SET status = 'blocked', evidence_summary = ?, completed_at = ? WHERE id = ?",
           ).run(stepDecision.reason, nowIso(), step.id);
-          throw new Error(`Step blocked by policy: ${stepDecision.reason}`);
+          throw new PolicyBlockError(`Step blocked by policy: ${stepDecision.reason}`);
         }
 
         this.db.raw.prepare("UPDATE task_steps SET status = 'running', started_at = ? WHERE id = ?").run(nowIso(), step.id);
@@ -586,11 +652,12 @@ export class AutonomyEngine {
       });
     } catch (err) {
       const msg = (err as Error).message || 'Execution error';
+      const isPolicyOrKill = err instanceof PolicyBlockError || err instanceof KillSwitchError;
       const retries = task.retry_count + 1;
-      const canRetry = !msg.includes('kill switch') && !msg.includes('policy') && retries <= task.max_retries;
+      const canRetry = !isPolicyOrKill && retries <= task.max_retries;
       const backoffMs = Math.min(60_000, 1000 * 2 ** retries);
       const nextRetryAt = canRetry ? new Date(Date.now() + backoffMs).toISOString() : null;
-      const failStatus: TaskStatus = msg.includes('policy') || msg.includes('kill switch')
+      const failStatus: TaskStatus = isPolicyOrKill
         ? 'blocked'
         : canRetry
           ? 'queued'
@@ -639,38 +706,65 @@ export class AutonomyEngine {
     reason: string;
     user: PublicUser;
   }): ApprovalRecord {
-    const row = this.db.raw.prepare('SELECT * FROM approvals WHERE id = ?').get(params.approvalId) as unknown as
-      | ApprovalRow
-      | undefined;
-    if (!row) throw new Error('Approval record not found.');
-    if (row.status !== 'pending') throw new Error(`Approval has already been ${row.status}.`);
-
-    // Enforce adult authorizer restriction strictly in application code
-    if (params.decision === 'approved' && row.requires_adult_authorizer === 1 && !params.user.isAdultAuthorizer) {
-      recordAuditEvent(this.db, {
-        actorId: params.user.id,
-        actorType: 'user',
-        action: 'approval.decide',
-        resourceType: 'approval',
-        resourceId: params.approvalId,
-        outcome: 'denied',
-        metadata: { reason: 'adult_authorizer_required' },
-      });
-      throw new Error(
-        'This consequential action requires approval from an authorized adult account holder (isAdultAuthorizer = true).',
-      );
+    // Rejecting is always permitted during an emergency stop; approving is blocked while kill switch is active.
+    if (params.decision === 'approved' && this.policyEngine.getKillSwitchState().active) {
+      throw new KillSwitchError('Cannot approve actions while global emergency kill switch is active.');
     }
 
     const ts = nowIso();
+    let requiresAdult = false;
+
     this.db.transaction(() => {
-      this.db.raw.prepare(`
+      const row = this.db.raw.prepare('SELECT * FROM approvals WHERE id = ?').get(params.approvalId) as unknown as
+        | ApprovalRow
+        | undefined;
+      if (!row) throw new Error('Approval record not found.');
+      if (row.status !== 'pending') throw new Error(`Approval has already been ${row.status}.`);
+      requiresAdult = row.requires_adult_authorizer === 1;
+
+      // Enforce adult authorizer restriction strictly inside atomic transaction
+      if (params.decision === 'approved' && requiresAdult && !params.user.isAdultAuthorizer) {
+        recordAuditEvent(this.db, {
+          actorId: params.user.id,
+          actorType: 'user',
+          action: 'approval.decide',
+          resourceType: 'approval',
+          resourceId: params.approvalId,
+          outcome: 'denied',
+          metadata: { reason: 'adult_authorizer_required' },
+        });
+        throw new Error(
+          'This consequential action requires approval from an authorized adult account holder (isAdultAuthorizer = true).',
+        );
+      }
+
+      const payload = JSON.parse(row.payload_json || '{}') as { expenseId?: string };
+
+      // Re-verify budget headroom inside BEGIN IMMEDIATE before approving financial commitments!
+      if (params.decision === 'approved' && payload.expenseId) {
+        const exp = this.db.raw.prepare('SELECT * FROM expenses WHERE id = ?').get(payload.expenseId) as
+          | { line_item_id: string | null; amount_ngn: number; category: string }
+          | undefined;
+        if (exp) {
+          const check = this.policyEngine.checkBudgetHeadroom(exp.category, exp.amount_ngn);
+          if (!check.withinBudget) {
+            throw new PolicyBlockError(
+              `Budget headroom exceeded at approval time: ${check.reason}`,
+            );
+          }
+        }
+      }
+
+      const updated = this.db.raw.prepare(`
         UPDATE approvals
         SET status = ?, decision_reason = ?, decided_by = ?, decided_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status = 'pending'
       `).run(params.decision, params.reason.trim() || null, params.user.id, ts, params.approvalId);
+      if (updated.changes !== 1) {
+        throw new Error('Approval decision conflicted with a concurrent update.');
+      }
 
-      // Link expense updates if this is a financial expense approval
-      const payload = JSON.parse(row.payload_json || '{}') as { expenseId?: string };
+      // Link expense updates cleanly — target EXACT line_item_id when present, else single category row
       if (payload.expenseId) {
         const exp = this.db.raw.prepare('SELECT * FROM expenses WHERE id = ?').get(payload.expenseId) as
           | { line_item_id: string | null; amount_ngn: number; category: string }
@@ -681,11 +775,19 @@ export class AutonomyEngine {
             payload.expenseId,
           );
           if (params.decision === 'approved') {
-            this.db.raw.prepare(`
-              UPDATE budget_line_items
-              SET committed_ngn = committed_ngn + ?
-              WHERE (id = ? OR category = ?) AND budget_id = 'budget-caravan-launch'
-            `).run(exp.amount_ngn, exp.line_item_id ?? '', exp.category);
+            if (exp.line_item_id) {
+              this.db.raw.prepare(`
+                UPDATE budget_line_items
+                SET committed_ngn = committed_ngn + ?
+                WHERE id = ? AND budget_id = 'budget-caravan-launch'
+              `).run(exp.amount_ngn, exp.line_item_id);
+            } else {
+              this.db.raw.prepare(`
+                UPDATE budget_line_items
+                SET committed_ngn = committed_ngn + ?
+                WHERE category = ? AND budget_id = 'budget-caravan-launch'
+              `).run(exp.amount_ngn, exp.category);
+            }
           }
         }
       }
@@ -727,7 +829,7 @@ export class AutonomyEngine {
       resourceType: 'approval',
       resourceId: params.approvalId,
       outcome: 'success',
-      metadata: { requiresAdultAuthorizer: row.requires_adult_authorizer === 1, reason: params.reason },
+      metadata: { requiresAdultAuthorizer: requiresAdult, reason: params.reason },
     });
 
     const refreshed = this.db.raw.prepare('SELECT * FROM approvals WHERE id = ?').get(params.approvalId) as unknown as ApprovalRow;

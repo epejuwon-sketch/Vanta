@@ -4,6 +4,8 @@ import { generateOpaqueToken, hashPassword, hashToken, verifyPassword } from '..
 import { recordAuditEvent } from '../audit.js';
 import type { PublicUser, UserRole } from '../../shared/types.js';
 
+const DUMMY_PASSWORD_HASH = hashPassword('vanta-timing-equalization-placeholder-not-a-user');
+
 interface UserRow {
   id: string;
   email: string;
@@ -46,14 +48,16 @@ export class AuthService {
     displayName: string;
     isAdultAuthorizer?: boolean;
   }): { user: PublicUser; sessionToken: string } {
-    const count = this.userCount();
-    if (count > 0) {
-      throw new AuthError('Initial owner account already exists. Sign in or ask an owner to provision accounts.', 409);
-    }
-    return this.createUserAndSession({
-      ...input,
-      role: input.isAdultAuthorizer ? 'adult_authorizer' : 'owner',
-      isAdultAuthorizer: Boolean(input.isAdultAuthorizer),
+    return this.db.transaction(() => {
+      const count = this.userCount();
+      if (count > 0) {
+        throw new AuthError('Initial owner account already exists. Sign in or ask an owner to provision accounts.', 409);
+      }
+      return this.createUserAndSession({
+        ...input,
+        role: input.isAdultAuthorizer ? 'adult_authorizer' : 'owner',
+        isAdultAuthorizer: Boolean(input.isAdultAuthorizer),
+      });
     });
   }
 
@@ -118,6 +122,8 @@ export class AuthService {
     const row = this.db.raw.prepare('SELECT * FROM users WHERE email = ?').get(email) as unknown as UserRow | undefined;
 
     if (!row) {
+      // Equalize timing to avoid revealing whether an email exists
+      verifyPassword(input.password, DUMMY_PASSWORD_HASH);
       recordAuditEvent(this.db, {
         actorId: email || 'unknown',
         actorType: 'user',

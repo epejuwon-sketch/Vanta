@@ -1,6 +1,6 @@
 import type { VantaDatabase } from './db/database.js';
 import { nowIso, uid } from './db/database.js';
-import { redactSecrets } from './crypto.js';
+import { redactObject, redactSecrets } from './crypto.js';
 
 export function recordAuditEvent(
   db: VantaDatabase,
@@ -14,7 +14,7 @@ export function recordAuditEvent(
     metadata?: Record<string, unknown>;
   },
 ): void {
-  const safeMeta = params.metadata ? redactSecrets(JSON.stringify(params.metadata)) : '{}';
+  const safeMeta = params.metadata ? JSON.stringify(redactObject(params.metadata)) : '{}';
   db.raw.prepare(`
     INSERT INTO audit_events (
       id, actor_id, actor_type, action, resource_type, resource_id, outcome, metadata_json, created_at
@@ -42,7 +42,7 @@ export function recordExecutionLog(
     details?: Record<string, unknown>;
   },
 ): void {
-  const safeDetails = params.details ? redactSecrets(JSON.stringify(params.details)) : '{}';
+  const safeDetails = params.details ? JSON.stringify(redactObject(params.details)) : '{}';
   db.raw.prepare(`
     INSERT INTO execution_logs (id, task_id, agent_id, level, event, details_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)

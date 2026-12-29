@@ -73,8 +73,39 @@ const SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: 'AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { label: 'Private Key Block', regex: /-----BEGIN (RSA |EC |OPENSSH |)PRIVATE KEY-----/ },
   { label: 'Bearer JWT', regex: /\beyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\b/ },
-  { label: 'Raw Password Assignment', regex: /\b(password|api_key|secret_key|service_role_key)\s*[:=]\s*["']?[^\s"']{8,}/i },
+  { label: 'Bearer Token Header', regex: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/i },
+  { label: 'Raw Password Assignment', regex: /\b(password|passwd|api_?key|secret_?key|service_role_key|access_?token|refresh_?token|x-api-key|x-goog-api-key)\s*[:=]\s*["']?[^\s"',}]{8,}/i },
 ];
+
+const SENSITIVE_FIELD_NAMES = new Set([
+  'password',
+  'passwordhash',
+  'password_hash',
+  'passwd',
+  'apikey',
+  'api_key',
+  'secret',
+  'secretkey',
+  'secret_key',
+  'token',
+  'accesstoken',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+  'sessiontoken',
+  'session_token',
+  'authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'encrypted_credentials',
+  'encryptedcredentials',
+  'credentials',
+  'masterkey',
+  'master_key',
+  'privatekey',
+  'private_key',
+  'service_role_key',
+]);
 
 export function detectSensitiveSecret(text: string): { found: boolean; labels: string[] } {
   const labels: string[] = [];
@@ -91,4 +122,22 @@ export function redactSecrets(text: string): string {
     result = result.replace(globalRegex, `[REDACTED:${p.label}]`);
   }
   return result;
+}
+
+export function redactObject(value: unknown, depth = 0): unknown {
+  if (depth > 8) return '[TRUNCATED]';
+  if (typeof value === 'string') return redactSecrets(value);
+  if (Array.isArray(value)) return value.map((item) => redactObject(item, depth + 1));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_FIELD_NAMES.has(k.toLowerCase())) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactObject(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
 }

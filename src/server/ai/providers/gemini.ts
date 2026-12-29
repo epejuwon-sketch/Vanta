@@ -41,11 +41,20 @@ export class GeminiProvider implements AIProviderAdapter {
             responseMimeType: 'application/json',
           },
         }),
+        redirect: 'error',
         signal: controller.signal,
       });
 
       if (!res.ok) {
-        throw new Error(`Gemini API returned HTTP ${res.status}`);
+        const cls =
+          res.status === 401 || res.status === 403
+            ? 'authentication error'
+            : res.status === 429
+              ? 'rate limit exceeded'
+              : res.status >= 500
+                ? 'upstream outage'
+                : 'request error';
+        throw new Error(`Gemini API ${cls} (HTTP ${res.status})`);
       }
 
       const data = (await res.json()) as {
@@ -54,6 +63,7 @@ export class GeminiProvider implements AIProviderAdapter {
       };
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
       if (!rawText) throw new Error('Gemini returned empty completion content.');
+      if (rawText.length > 65_536) throw new Error('Gemini response exceeded maximum safe size (64 KiB).');
 
       const inputTokens = data.usageMetadata?.promptTokenCount ?? 0;
       const outputTokens = data.usageMetadata?.candidatesTokenCount ?? 0;
