@@ -4,10 +4,13 @@ import fs from 'node:fs';
 import type { DatabaseDialect } from './db/types.js';
 
 import { Keyring } from './crypto/keyring.js';
+import { resolveVantaEnv, validateStagingOrProdConfig, type VantaEnvironment } from './staging.js';
 
 export interface AppConfig {
   port: number;
   nodeEnv: string;
+  vantaEnv?: VantaEnvironment;
+  isStaging?: boolean;
   isProd: boolean;
   dbDialect: DatabaseDialect;
   dbPath: string;
@@ -60,6 +63,10 @@ export interface AppConfig {
   postgresConfigured: boolean;
   supabaseConfigured: boolean;
   trustProxy: boolean;
+  ciConfig?: {
+    githubRepo: string | null;
+    githubToken: string | null;
+  };
 }
 
 function parseIntInRange(raw: string | undefined, fallback: number, min: number, max: number, name: string): number {
@@ -117,7 +124,9 @@ function loadKeyring(isProd: boolean): { keyring: Keyring; masterKey: Buffer; ep
 
 export function loadConfig(): AppConfig {
   const nodeEnv = process.env.NODE_ENV ?? 'development';
-  const isProd = nodeEnv === 'production';
+  const vantaEnv = resolveVantaEnv(process.env.VANTA_ENV, nodeEnv);
+  const isStaging = vantaEnv === 'staging';
+  const isProd = vantaEnv === 'production';
   const port = parseIntInRange(process.env.PORT, 4320, 1, 65535, 'PORT');
   const databaseUrl = process.env.DATABASE_URL?.trim() || null;
   const rawDialect = process.env.DB_DIALECT?.trim().toLowerCase();
@@ -146,9 +155,9 @@ export function loadConfig(): AppConfig {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const { keyring, masterKey, ephemeral } = loadKeyring(isProd);
+  const { keyring, masterKey, ephemeral } = loadKeyring(isProd || isStaging);
   const cookieSecure =
-    process.env.VANTA_COOKIE_SECURE === 'true' || (isProd && process.env.VANTA_COOKIE_SECURE !== 'false');
+    process.env.VANTA_COOKIE_SECURE === 'true' || ((isProd || isStaging) && process.env.VANTA_COOKIE_SECURE !== 'false');
 
   const taskLeaseMs = parseIntInRange(process.env.VANTA_TASK_LEASE_MS, 30_000, 1_000, 600_000, 'VANTA_TASK_LEASE_MS');
   const taskHeartbeatMs = parseIntInRange(
@@ -159,9 +168,11 @@ export function loadConfig(): AppConfig {
     'VANTA_TASK_HEARTBEAT_MS',
   );
 
-  return {
+  const config: AppConfig = {
     port,
     nodeEnv,
+    vantaEnv,
+    isStaging,
     isProd,
     dbDialect,
     dbPath,
@@ -228,5 +239,24 @@ export function loadConfig(): AppConfig {
     postgresConfigured: Boolean(databaseUrl),
     supabaseConfigured: Boolean(process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()),
     trustProxy: process.env.TRUST_PROXY === 'true',
+    ciConfig: {
+      githubRepo: process.env.GITHUB_REPO?.trim() || null,
+      githubToken: process.env.GITHUB_CI_READ_TOKEN?.trim() || null,
+    },
   };
+
+  if (isStaging || isProd) {
+    const validation = validateStagingOrProdConfig(config, {
+      vantaEnv,
+      allowEphemeralKey: process.env.VANTA_ALLOW_EPHEMERAL_KEY === 'true',
+      allowInsecureLocalDb: process.env.VANTA_ALLOW_INSECURE_LOCAL_DB === 'true',
+      prodHostDenylist: (process.env.VANTA_PROD_HOST_DENYLIST ?? '').split(','),
+      keyringEnvConfigured: Boolean(process.env.VANTA_KEYRING_JSON?.trim()),
+    });
+    if (!validation.valid) {
+      throw new Error(`Invalid ${vantaEnv} configuration:\n- ${validation.errors.join('\n- ')}`);
+    }
+  }
+
+  return config;
 }

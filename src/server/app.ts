@@ -840,6 +840,40 @@ export function createVantaApp(
     return c.json({ diagnostics });
   });
 
+  // v0.5 Truthful GitHub Actions CI status (AWAITING_CONFIGURATION if unconfigured)
+  api.get('/diagnostics/ci', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    const { fetchCiStatus } = await import('./integrations/ciStatus.js');
+    const ci = await fetchCiStatus({
+      githubRepo: config.ciConfig?.githubRepo ?? null,
+      githubToken: config.ciConfig?.githubToken ?? null,
+    });
+    return c.json({ ci });
+  });
+
+  // v0.5 Full staging verification readiness report (zero secrets ever returned)
+  api.get('/diagnostics/readiness', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    const { fetchCiStatus } = await import('./integrations/ciStatus.js');
+    const { buildStartupReadinessReport } = await import('./staging.js');
+    const dbDiagnostics = await collectDatabaseDiagnostics(db, config, policy, {
+      workerId: engine.workerId,
+      leaseDurationMs: engine.leaseDurationMs,
+      heartbeatIntervalMs: engine.heartbeatIntervalMs,
+    });
+    const ciStatus = await fetchCiStatus({
+      githubRepo: config.ciConfig?.githubRepo ?? null,
+      githubToken: config.ciConfig?.githubToken ?? null,
+    });
+    const report = buildStartupReadinessReport({
+      environment: config.vantaEnv ?? (config.isProd ? 'production' : 'development'),
+      config,
+      dbDiagnostics,
+      aiProviders: aiRouter.listProviderStatuses(),
+      integrations: await vault.list(),
+      ciStatus,
+    });
+    return c.json({ report, ciStatus, dbDiagnostics });
+  });
+
   // v0.4 CARAVAN read-only intelligence layer (strictly GET-only, zero invented endpoints)
   api.get('/caravan/intelligence', async (c) => {
     return c.json({

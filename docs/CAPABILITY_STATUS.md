@@ -27,7 +27,9 @@ Every capability is labelled strictly by its actual verified state.
 | Gmail, WhatsApp Business, Google Calendar, Metricool, Meta Ads, Google Ads, CARAVAN Backend, Cloudflare, Supabase, Vercel | **Awaiting configuration** | Honest capability descriptors + versioned AES-256-GCM keyring ready. Zero fabricated connections or write permissions. |
 | Isolated Browser Automation | **Planned** | No isolated headless browser worker runtime attached. |
 | Live CARAVAN Analytics & Billing | **Unavailable** | CARAVAN is pre-launch with billing disabled. |
-| CI Pipeline (`.github/workflows/`) | **Not implemented** | No automated remote CI workflow configured yet. |
-| Production Dependency Audit (`npm audit`) | **Operational** | `0 vulnerabilities` (`@hono/node-server@2.2.0`, `zod@4.6.7`, `pg@8.23.1`). |
+| Staging Config Profile & Startup Readiness Report | **Operational** | Strict `VANTA_ENV=staging`/`production` validation (TLS, cookies, keyring, origin, `VANTA_PROD_HOST_DENYLIST` isolation), categorized readiness API (`/api/v1/diagnostics/readiness`), redacted boot summary. |
+| Smoke Test CLIs (`smoke:gemini`, `smoke:caravan`) | **Operational (CLI) / Blocked (creds)** | Exit `2` (`BLOCKED`) honestly when env vars are unset; zero-token Gemini metadata check and strictly `GET`-only CARAVAN Zod check ready for staging creds. |
+| CI Pipeline (`.github/workflows/ci.yml`, `secret-scan.yml`) | **Implemented (pending remote run)** | Hardened `contents: read`, `npm ci --ignore-scripts`, concurrency cancel, real `postgres:16-alpine` service, `npm audit --audit-level=moderate`, zero auto-deploy. Dashboard CI card honestly shows `AWAITING_CONFIGURATION` without `GITHUB_REPO` / `GITHUB_CI_READ_TOKEN`. |
+| Production Dependency Audit (`npm audit`) | **Operational** | `0 vulnerabilities` (`@hono/node-server@2.2.0`, `zod@4.6.7`, `pg@8.23.1`). `audit:deps` fails non-zero on moderate+ advisories. |
 
 

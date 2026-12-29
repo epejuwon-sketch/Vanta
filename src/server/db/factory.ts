@@ -9,6 +9,14 @@ export async function createDatabaseFromConfig(config: AppConfig): Promise<Datab
     if (!config.databaseUrl) {
       throw new Error('DB_DIALECT=postgres requires DATABASE_URL to be configured.');
     }
+    const strictEnv = Boolean(config.isStaging || config.isProd);
+    if (strictEnv && !config.pgSsl) {
+      const hostname = new URL(config.databaseUrl).hostname.toLowerCase();
+      const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+      if (!(process.env.VANTA_ALLOW_INSECURE_LOCAL_DB === 'true' && isLocal)) {
+        throw new Error('Staging and production PostgreSQL connections require TLS (PG_SSL=true).');
+      }
+    }
     const adapter = new PostgresAdapter({
       connectionString: config.databaseUrl,
       maxPoolSize: config.pgPoolMax,

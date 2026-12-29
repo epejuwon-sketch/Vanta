@@ -88,6 +88,22 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
   const [integrations, setIntegrations] = useState<IntegrationRecord[]>([]);
   const [providers, setProviders] = useState<AIProviderStatus[]>([]);
   const [dbDiag, setDbDiag] = useState<DatabaseDiagnostics | null>(null);
+  const [readiness, setReadiness] = useState<{
+    report: {
+      environment: string;
+      stagingReady: boolean;
+      summary: Record<string, number>;
+    };
+    ciStatus: {
+      status: string;
+      buildVerificationStatus: string;
+      repository: string | null;
+      latestRun: { name: string; status: string; conclusion: string | null; branch: string; updatedAt: string } | null;
+      lastSuccessfulRun: { name: string; updatedAt: string } | null;
+      lastFailedRun: { name: string; updatedAt: string } | null;
+      note: string;
+    };
+  } | null>(null);
   const [filter, setFilter] = useState<FilterKey>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [diag, setDiag] = useState<IntegrationDiagnosticsPayload | null>(null);
@@ -108,10 +124,13 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
       // Viewer may still load integrations cleanly
     }
     try {
+      const rRes = await apiRequest<NonNullable<typeof readiness>>('/diagnostics/readiness');
+      setReadiness(rRes);
       const dRes = await apiRequest<{ diagnostics: DatabaseDiagnostics }>('/diagnostics/database');
       setDbDiag(dRes.diagnostics);
     } catch {
       setDbDiag(null);
+      setReadiness(null);
     }
   };
 
@@ -315,6 +334,68 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
         </section>
       )}
 
+      {/* v0.5 Staging Environment & CI Status Panel */}
+      {readiness && (
+        <section className="glass-panel rounded-2xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Staging &amp; CI Verification</h2>
+              <p className="text-[11px] text-slate-500">
+                Environment: <strong className="uppercase text-slate-800">{readiness.report.environment}</strong>
+                {' · '}
+                Staging Ready: <strong className="text-slate-800">{readiness.report.stagingReady ? 'yes' : 'no'}</strong>
+              </p>
+            </div>
+            <StatusBadge
+              status={
+                readiness.ciStatus.status === 'awaiting_configuration'
+                  ? 'awaiting_configuration'
+                  : readiness.ciStatus.buildVerificationStatus === 'passing'
+                    ? 'operational'
+                    : readiness.ciStatus.buildVerificationStatus === 'failing'
+                      ? 'unavailable'
+                      : 'partially_operational'
+              }
+              label={`CI: ${readiness.ciStatus.buildVerificationStatus.replace(/_/g, ' ').toUpperCase()}`}
+            />
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2">
+              <p className="text-[10px] text-slate-400">Verified</p>
+              <p className="font-semibold text-emerald-700">{readiness.report.summary.verified ?? 0}</p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2">
+              <p className="text-[10px] text-slate-400">Unverified</p>
+              <p className="font-semibold text-sky-700">{readiness.report.summary.configured_unverified ?? 0}</p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2">
+              <p className="text-[10px] text-slate-400">Missing Config</p>
+              <p className="font-semibold text-amber-700">{readiness.report.summary.missing_configuration ?? 0}</p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2">
+              <p className="text-[10px] text-slate-400">Invalid Config</p>
+              <p className="font-semibold text-rose-700">{readiness.report.summary.invalid_configuration ?? 0}</p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2">
+              <p className="text-[10px] text-slate-400">Failures</p>
+              <p className="font-semibold text-rose-700">{readiness.report.summary.operational_failure ?? 0}</p>
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-600">{readiness.ciStatus.note}</p>
+          {readiness.ciStatus.latestRun && (
+            <div className="flex flex-wrap gap-3 text-[11px] text-slate-600">
+              <span>Latest: <strong>{readiness.ciStatus.latestRun.name}</strong> ({readiness.ciStatus.latestRun.conclusion ?? readiness.ciStatus.latestRun.status})</span>
+              {readiness.ciStatus.lastSuccessfulRun && (
+                <span>Last pass: {formatDateTime(readiness.ciStatus.lastSuccessfulRun.updatedAt)}</span>
+              )}
+              {readiness.ciStatus.lastFailedRun && (
+                <span>Last fail: {formatDateTime(readiness.ciStatus.lastFailedRun.updatedAt)}</span>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Database Readiness Panel */}
       {dbDiag && (
         <section className="glass-panel rounded-2xl p-5 space-y-2">
@@ -325,7 +406,7 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
             </div>
             <StatusBadge status={dbDiag.healthy ? 'healthy' : 'unavailable'} />
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
             <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2.5">
               <p className="text-[10px] text-slate-400 uppercase">Engine</p>
               <p className="font-medium text-slate-800">{dbDiag.dialect.toUpperCase()} · {dbDiag.latencyMs ?? '—'} ms</p>
@@ -346,6 +427,12 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
             <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2.5">
               <p className="text-[10px] text-slate-400 uppercase">Backups</p>
               <p className="font-medium text-slate-800">{dbDiag.backup.configured ? dbDiag.backup.provider : 'Not configured'}</p>
+            </div>
+            <div className="rounded-xl bg-white/70 border border-slate-200/70 p-2.5">
+              <p className="text-[10px] text-slate-400 uppercase">Recovery</p>
+              <p className="font-medium text-slate-800">
+                {dbDiag.recovery.expiredRunningTasks} exp · {dbDiag.recovery.blockedUnknownEffectTasks} blk
+              </p>
             </div>
           </div>
           <p className="text-[11px] text-slate-500">{dbDiag.backup.note}</p>

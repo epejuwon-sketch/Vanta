@@ -17,6 +17,36 @@ async function main() {
   const recovery = await ctx.engine.recoverExpiredLeases();
   logEvent('info', 'autonomy.startup_recovery', { ...recovery, workerId: ctx.engine.workerId });
 
+  try {
+    const { collectDatabaseDiagnostics } = await import('./db/diagnostics.js');
+    const { fetchCiStatus } = await import('./integrations/ciStatus.js');
+    const { buildStartupReadinessReport } = await import('./staging.js');
+    const dbDiag = await collectDatabaseDiagnostics(db, config, ctx.policy, {
+      workerId: ctx.engine.workerId,
+      leaseDurationMs: ctx.engine.leaseDurationMs,
+      heartbeatIntervalMs: ctx.engine.heartbeatIntervalMs,
+    });
+    const ci = await fetchCiStatus({
+      githubRepo: config.ciConfig?.githubRepo ?? null,
+      githubToken: config.ciConfig?.githubToken ?? null,
+    });
+    const report = buildStartupReadinessReport({
+      environment: config.vantaEnv ?? (config.isProd ? 'production' : 'development'),
+      config,
+      dbDiagnostics: dbDiag,
+      aiProviders: ctx.aiRouter.listProviderStatuses(),
+      integrations: await ctx.vault.list(),
+      ciStatus: ci,
+    });
+    logEvent('info', 'vanta.startup_readiness', {
+      environment: report.environment,
+      stagingReady: report.stagingReady,
+      summary: report.summary,
+    });
+  } catch (err) {
+    logEvent('warn', 'vanta.startup_readiness_failed', { error: (err as Error).message });
+  }
+
   ctx.engine.startWorker(2500);
 
   if (

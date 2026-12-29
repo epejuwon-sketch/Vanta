@@ -1,0 +1,71 @@
+name: VANTA CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vanta-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Test (SQLite + PostgreSQL 16), Build & Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vanta_ci
+          POSTGRES_PASSWORD: vanta_ci_ephemeral_only
+          POSTGRES_DB: vanta_ci
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vanta_ci -d vanta_ci"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=12
+
+    env:
+      NODE_ENV: test
+      VANTA_TEST_DATABASE_URL: postgresql://vanta_ci:vanta_ci_ephemeral_only@127.0.0.1:5432/vanta_ci
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies cleanly from lockfile
+        run: npm ci --ignore-scripts
+
+      - name: Verify PostgreSQL service readiness
+        run: |
+          node -e "const pg = require('pg'); const c = new pg.Client({ connectionString: process.env.VANTA_TEST_DATABASE_URL }); c.connect().then(() => c.query('SELECT version()')).then(r => { console.log('Postgres ready:', r.rows[0].version.split(',')[0]); return c.end(); }).catch(e => { console.error('Postgres failed:', e.message); process.exit(1); });"
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run full test suite (SQLite + real PostgreSQL 16)
+        run: npm test
+
+      - name: Build client & server
+        run: npm run build
+
+      - name: Dependency security audit
+        run: npm audit --audit-level=moderate

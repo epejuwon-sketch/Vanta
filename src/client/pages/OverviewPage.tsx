@@ -146,9 +146,21 @@ export const OverviewPage: React.FC<{ data: OverviewPayload | null; onNavigate: 
             <li className="glass-card-subtle rounded-xl p-3 flex items-center justify-between gap-2">
               <span>
                 <strong className="text-slate-800">External LLM Provider:</strong>{' '}
-                {data.runtimeHonesty.liveLlmConfigured ? 'Configured server-side' : 'Not configured — deterministic local planner active'}
+                {data.providers.some((p) => p.id !== 'local_rule_planner' && p.verified)
+                  ? 'Live-verified server-side'
+                  : data.runtimeHonesty.liveLlmConfigured
+                    ? 'Configured, awaiting live verification'
+                    : 'Not configured — deterministic local planner active'}
               </span>
-              <StatusBadge status={data.runtimeHonesty.liveLlmConfigured ? 'operational' : 'awaiting_configuration'} />
+              <StatusBadge
+                status={
+                  data.providers.some((p) => p.id !== 'local_rule_planner' && p.verified)
+                    ? 'operational'
+                    : data.runtimeHonesty.liveLlmConfigured
+                      ? 'partially_operational'
+                      : 'awaiting_configuration'
+                }
+              />
             </li>
             <li className="glass-card-subtle rounded-xl p-3 flex items-center justify-between gap-2">
               <span>

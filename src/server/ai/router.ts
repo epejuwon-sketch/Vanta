@@ -287,7 +287,12 @@ export class AIRouter {
     let estimatedCostUsd = 0;
 
     if (mode === 'metadata_health_check' && provider instanceof GeminiProvider) {
-      const hc = await provider.healthCheck(timeoutMs);
+      let hc = await provider.healthCheck(timeoutMs);
+      // Bounded single retry ONLY on transient 5xx / timeout / network outage (never auth 401/403 or 429)
+      const isTransient = !hc.healthy && (hc.statusCode === null || hc.statusCode >= 500);
+      if (isTransient) {
+        hc = await provider.healthCheck(timeoutMs);
+      }
       healthy = hc.healthy;
       httpStatus = hc.statusCode;
       latencyMs = hc.latencyMs;
