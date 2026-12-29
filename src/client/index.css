@@ -1,0 +1,144 @@
+@import "tailwindcss";
+
+:root {
+  --bg-base: #eef2f7;
+  --bg-surface: rgba(255, 255, 255, 0.72);
+  --bg-surface-strong: rgba(255, 255, 255, 0.88);
+  --border-glass: rgba(255, 255, 255, 0.88);
+  --border-subtle: rgba(148, 163, 184, 0.22);
+  --text-primary: #0f1d33;
+  --text-secondary: #485b78;
+  --text-muted: #6c7f99;
+  --accent-ice: #0284c7;
+  --accent-aurora: #38bdf8;
+  --accent-deep: #1d4ed8;
+  --danger: #be123c;
+  --warning: #b45309;
+  --success: #047857;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color: var(--text-primary);
+  background:
+    radial-gradient(ellipse 90% 60% at 15% 0%, rgba(186, 230, 253, 0.62) 0%, transparent 60%),
+    radial-gradient(ellipse 70% 55% at 88% 12%, rgba(219, 234, 254, 0.72) 0%, transparent 58%),
+    radial-gradient(ellipse 80% 65% at 50% 100%, rgba(207, 250, 254, 0.42) 0%, transparent 60%),
+    linear-gradient(180deg, #f3f6fb 0%, #eaf0f7 55%, #eef3f9 100%);
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-tech {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+.glass-panel {
+  background: var(--bg-surface);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border-glass);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 10px 34px rgba(15, 35, 72, 0.055),
+    0 2px 6px rgba(15, 35, 72, 0.03);
+}
+
+.glass-card-subtle {
+  background: rgba(255, 255, 255, 0.56);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
+}
+
+@keyframes orbBreathe {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.7) inset,
+      0 0 42px rgba(56, 189, 248, 0.32),
+      0 18px 48px rgba(29, 78, 216, 0.14);
+  }
+  50% {
+    transform: scale(1.035);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.85) inset,
+      0 0 64px rgba(56, 189, 248, 0.45),
+      0 22px 58px rgba(2, 132, 199, 0.18);
+  }
+}
+
+@keyframes auroraShift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes orbSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vanta-orb-core {
+  background: radial-gradient(circle at 30% 28%, #ffffff 0%, #e0f2fe 26%, #7dd3fc 56%, #2563eb 100%);
+  background-size: 160% 160%;
+  animation: orbBreathe 6s ease-in-out infinite, auroraShift 12s ease infinite;
+}
+
+.vanta-orb-stopped {
+  background: radial-gradient(circle at 32% 28%, #fff1f2 0%, #fecdd3 35%, #fb7185 72%, #9f1239 100%);
+  box-shadow: 0 0 38px rgba(225, 29, 72, 0.28), 0 14px 36px rgba(136, 19, 55, 0.15);
+}
+
+.vanta-orb-approval {
+  background: radial-gradient(circle at 32% 28%, #fffbeb 0%, #fde68a 34%, #38bdf8 76%, #1d4ed8 100%);
+  animation: orbBreathe 4s ease-in-out infinite;
+}
+
+.vanta-orb-ring {
+  animation: orbSpin 22s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vanta-orb-core,
+  .vanta-orb-approval,
+  .vanta-orb-ring {
+    animation: none !important;
+  }
+}
+
+.reduce-motion .vanta-orb-core,
+.reduce-motion .vanta-orb-approval,
+.reduce-motion .vanta-orb-ring {
+  animation: none !important;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+button:focus-visible {
+  outline: 2px solid #0284c7;
+  outline-offset: 2px;
+}
