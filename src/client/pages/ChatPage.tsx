@@ -265,18 +265,20 @@ export const ChatPage: React.FC<ChatPageProps> = ({
               }
 
               return (
-                <div key={msg.id} className="flex items-start gap-3">
-                  <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white shadow-sm ring-1 ring-slate-200/70">
-                    <img src="/vanta-logo.png" alt="VANTA" className="h-6 w-6 object-cover" />
+                <div key={msg.id} className="flex items-start gap-2.5 sm:gap-3">
+                  <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white shadow-sm ring-1 ring-slate-200/80">
+                    <img src="/vanta-logo.png" alt="VANTA" className="h-7 w-7 object-cover" />
                   </div>
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <MarkdownText content={msg.content} />
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <div className="min-w-0 max-w-[88%] sm:max-w-[82%] space-y-1.5">
+                    <div className="rounded-3xl rounded-tl-lg border border-white/95 bg-white/88 px-4 py-3 shadow-sm shadow-slate-900/5 backdrop-blur-md">
+                      <MarkdownText content={msg.content} />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 px-1">
                       {msg.needsApiKey && (
                         <button
                           type="button"
                           onClick={onOpenApiKeyModal}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 transition-colors"
+                          className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3 py-1 text-[11px] font-semibold text-white shadow-sm hover:bg-sky-700 transition-colors"
                         >
                           <KeyRound className="h-3 w-3" />
                           Add AI Key
@@ -285,7 +287,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                       <button
                         type="button"
                         onClick={() => void copyMessage(msg.id, msg.content)}
-                        className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-white/80 hover:text-slate-700 transition-colors"
+                        className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-white/80 hover:text-slate-800 transition-colors"
                         aria-label="Copy response"
                       >
                         {copiedId === msg.id ? (
@@ -295,7 +297,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                         )}
                         {copiedId === msg.id ? 'Copied' : 'Copy'}
                       </button>
-                      <span className="text-[11px] text-slate-400">
+                      <span className="text-[11px] text-slate-500">
                         {providerShortLabel(msg.providerId, msg.model)}
                         {msg.latencyMs ? ` · ${msg.latencyMs}ms` : ''}
                       </span>
@@ -306,12 +308,14 @@ export const ChatPage: React.FC<ChatPageProps> = ({
             })}
 
             {sending && (
-              <div className="flex items-start gap-3">
-                <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white shadow-sm ring-1 ring-slate-200/70">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+              <div className="flex items-start gap-2.5 sm:gap-3">
+                <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white shadow-sm ring-1 ring-slate-200/80">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
                 </div>
-                <div className="flex items-center gap-2 pt-1 text-xs text-slate-500">
-                  <span>Thinking…</span>
+                <div className="inline-flex items-center gap-1.5 rounded-3xl rounded-tl-lg border border-white/95 bg-white/85 px-4 py-3 shadow-sm backdrop-blur-md">
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-bounce [animation-delay:-0.2s]" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-bounce [animation-delay:-0.1s]" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-bounce" />
                 </div>
               </div>
             )}

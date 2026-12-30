@@ -53,7 +53,7 @@ function makeConfig(overrides?: Partial<AppConfig>): AppConfig {
     sessionTtlHours: 24,
     aiKeys: { gemini: null, openai: null, anthropic: null },
     defaultModels: {
-      gemini: 'gemini-2.5-flash',
+      gemini: 'gemini-4-hydrogen',
       openai: 'gpt-4o-mini',
       anthropic: 'claude-3-5-sonnet-latest',
     },

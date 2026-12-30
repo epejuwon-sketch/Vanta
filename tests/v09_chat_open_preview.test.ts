@@ -217,4 +217,50 @@ describe('VANTA ChatGPT-Style Chat API & Open-Preview Mode', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('auto-falls back on Gemini HTTP 404 and discovers a live model via /v1beta/models when needed', async () => {
+    const origFetch = globalThis.fetch;
+    const { GeminiProvider } = await import('../src/server/ai/providers/gemini.js');
+    try {
+      const calledUrls: string[] = [];
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        calledUrls.push(u);
+        if (u.includes('models/gemini-2.5-flash:generateContent') || u.includes('gemini-4-hydrogen') || u.includes('gemini-3.8-flash') || u.includes('gemini-3.5-flash-lite')) {
+          return new Response(JSON.stringify({ error: { message: 'model not found' } }), { status: 404 });
+        }
+        if (u.endsWith('/v1beta/models') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              models: [
+                { name: 'models/gemini-9-future-flash', supportedGenerationMethods: ['generateContent'] },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.includes('gemini-9-future-flash:generateContent')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Hello from discovered Gemini model!' }] } }],
+              usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 8 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      }) as typeof fetch;
+
+      const gemini = new GeminiProvider('test-gemini-404-fallback-key', 'gemini-2.5-flash');
+      const res = await gemini.generateChat({
+        systemPrompt: 'Be helpful.',
+        messages: [{ role: 'user', content: 'Hi' }],
+      });
+      assert.equal(res.model, 'gemini-9-future-flash');
+      assert.equal(res.rawText, 'Hello from discovered Gemini model!');
+      assert.ok(calledUrls.some((u) => u.endsWith('/v1beta/models')));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -212,7 +212,7 @@ export function loadConfig(): AppConfig {
       anthropic: process.env.ANTHROPIC_API_KEY?.trim() || null,
     },
     defaultModels: {
-      gemini: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
+      gemini: process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen',
       openai: process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini',
       anthropic: process.env.ANTHROPIC_MODEL?.trim() || 'claude-3-5-sonnet-latest',
     },

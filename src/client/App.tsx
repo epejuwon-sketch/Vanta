@@ -800,6 +800,21 @@ export const App: React.FC = () => {
         )}
       </div>
 
+      {/* Floating Chat Bubble when browsing Workspace Tools */}
+      {page !== 'chat' && (
+        <button
+          type="button"
+          onClick={() => {
+            setPage('chat');
+            setToolsExpanded(false);
+          }}
+          aria-label="Open VANTA Chat"
+          className="fixed bottom-5 right-5 z-40 flex h-13 w-13 items-center justify-center rounded-full bg-slate-900 text-white shadow-xl shadow-slate-900/20 ring-2 ring-white/80 hover:bg-slate-800 hover:scale-105 active:scale-95 transition-all"
+        >
+          <MessageSquare className="h-5 w-5" />
+        </button>
+      )}
+
       {/* Simple 1-Click AI Key Modal */}
       <ApiKeyModal
         open={apiKeyModalOpen}
