@@ -13,6 +13,7 @@ import {
   Code2,
   AlertCircle,
   X,
+  Brain,
 } from 'lucide-react';
 import { VantaOrb } from '../components/VantaOrb';
 import { MarkdownText } from '../components/MarkdownText';
@@ -28,6 +29,7 @@ export interface ChatMessageItem {
   latencyMs: number | null;
   needsApiKey: boolean;
   createdAt: string;
+  savedMemoryTitle?: string | null;
 }
 
 export interface ChatAssistantOption {
@@ -45,9 +47,11 @@ interface ChatPageProps {
   activeAssistantId: string;
   assistants: ChatAssistantOption[];
   killSwitchActive: boolean;
+  memoryCount?: number;
   onSelectAssistant: (id: string) => void;
   onSend: (text: string) => Promise<void>;
   onOpenApiKeyModal: () => void;
+  onOpenMemoryModal?: () => void;
   onClearError: () => void;
 }
 
@@ -96,9 +100,11 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   activeAssistantId,
   assistants,
   killSwitchActive,
+  memoryCount = 0,
   onSelectAssistant,
   onSend,
   onOpenApiKeyModal,
+  onOpenMemoryModal,
   onClearError,
 }) => {
   const [input, setInput] = useState('');
@@ -274,6 +280,16 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                       <MarkdownText content={msg.content} />
                     </div>
                     <div className="flex flex-wrap items-center gap-2 px-1">
+                      {msg.savedMemoryTitle && (
+                        <button
+                          type="button"
+                          onClick={onOpenMemoryModal}
+                          className="inline-flex items-center gap-1 rounded-full border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors"
+                        >
+                          <Brain className="h-3 w-3" />
+                          Saved to memory
+                        </button>
+                      )}
                       {msg.needsApiKey && (
                         <button
                           type="button"
@@ -363,6 +379,24 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                 <KeyRound className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
                 <span>{hasLiveAi ? 'Manage AI Keys' : 'Add AI Key (Gemini / OpenAI)'}</span>
               </button>
+              {onOpenMemoryModal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlusOpen(false);
+                    onOpenMemoryModal();
+                  }}
+                  className="flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Brain className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    <span>Memory</span>
+                  </span>
+                  <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                    {memoryCount}
+                  </span>
+                </button>
+              )}
               <div className="my-1.5 border-t border-slate-100 dark:border-slate-800" />
               <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 Switch assistant

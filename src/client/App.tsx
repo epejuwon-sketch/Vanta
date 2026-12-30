@@ -23,10 +23,12 @@ import {
   LogOut,
   Moon,
   Sun,
+  Brain,
 } from 'lucide-react';
 import { apiRequest } from './lib/api';
 import { VantaOrb } from './components/VantaOrb';
 import { ApiKeyModal, type ProviderKeyMeta } from './components/ApiKeyModal';
+import { MemoryModal, readLocalMemories, writeLocalMemories } from './components/MemoryModal';
 import { ChatPage, type ChatAssistantOption, type ChatMessageItem } from './pages/ChatPage';
 import { CommandPage } from './pages/CommandPage';
 import { OverviewPage, type OverviewPayload } from './pages/OverviewPage';
@@ -38,7 +40,7 @@ import { MemoryPage } from './pages/MemoryPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
 import { ControlPage } from './pages/ControlPage';
 import { SettingsPage } from './pages/SettingsPage';
-import type { AIProviderId, AIProviderStatus, PublicUser, TaskRecord } from '../shared/types';
+import type { AIProviderId, AIProviderStatus, MemoryRecord, PublicUser, TaskRecord } from '../shared/types';
 
 type PageId =
   | 'chat'
@@ -129,6 +131,9 @@ export const App: React.FC = () => {
 
   // Menus & Modals
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [memories, setMemories] = useState<MemoryRecord[]>([]);
+  const [postgresConfigured, setPostgresConfigured] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [toolsExpanded, setToolsExpanded] = useState(false);
 
@@ -155,22 +160,33 @@ export const App: React.FC = () => {
 
   const loadChatMeta = useCallback(async () => {
     try {
-      const [meta, convRes] = await Promise.all([
+      const localBackup = readLocalMemories();
+      const [meta, convRes, memRes] = await Promise.all([
         apiRequest<{
           providers: AIProviderStatus[];
           providerKeyMeta: ProviderKeyMeta[];
           assistants: ChatAssistantOption[];
           killSwitchActive: boolean;
           masterKeyIsEphemeral: boolean;
+          postgresConfigured?: boolean;
         }>('/chat/meta'),
         apiRequest<{ conversations: ChatConversationSummary[] }>('/chat/conversations'),
+        localBackup.length > 0
+          ? apiRequest<{ memories: MemoryRecord[] }>('/chat/memory/sync', {
+              method: 'POST',
+              body: JSON.stringify({ memories: localBackup }),
+            })
+          : apiRequest<{ memories: MemoryRecord[] }>('/memory'),
       ]);
       setProviders(meta.providers);
       setProviderKeyMeta(meta.providerKeyMeta);
       setAssistants(meta.assistants.length ? meta.assistants : DEFAULT_ASSISTANTS);
       setKillSwitchActive(meta.killSwitchActive);
       setMasterKeyIsEphemeral(meta.masterKeyIsEphemeral);
+      setPostgresConfigured(Boolean(meta.postgresConfigured));
       setConversations(convRes.conversations);
+      setMemories(memRes.memories);
+      if (memRes.memories.length > 0) writeLocalMemories(memRes.memories);
     } catch {
       // Degrade quietly if unavailable
     }
@@ -597,8 +613,22 @@ export const App: React.FC = () => {
           )}
         </div>
 
-        {/* Minimal Footer: AI Key + Tools Toggle */}
+        {/* Minimal Footer: Memory + AI Key + Tools Toggle */}
         <div className="border-t border-slate-200/70 dark:border-slate-800 p-3 space-y-1.5">
+          <button
+            type="button"
+            onClick={() => setMemoryModalOpen(true)}
+            className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Brain className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              Memory
+            </span>
+            <span className="rounded-full bg-slate-200/70 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+              {memories.length}
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={() => setApiKeyModalOpen(true)}
@@ -797,9 +827,11 @@ export const App: React.FC = () => {
               activeAssistantId={activeAssistantId}
               assistants={assistants}
               killSwitchActive={killSwitchActive}
+              memoryCount={memories.length}
               onSelectAssistant={(id) => setActiveAssistantId(id)}
               onSend={sendMessage}
               onOpenApiKeyModal={() => setApiKeyModalOpen(true)}
+              onOpenMemoryModal={() => setMemoryModalOpen(true)}
               onClearError={() => setChatError(null)}
             />
           </main>
@@ -843,6 +875,15 @@ export const App: React.FC = () => {
           <MessageSquare className="h-5 w-5" />
         </button>
       )}
+
+      {/* Simple 1-Click Persistent Memory Modal */}
+      <MemoryModal
+        open={memoryModalOpen}
+        onClose={() => setMemoryModalOpen(false)}
+        memories={memories}
+        postgresConfigured={postgresConfigured}
+        onChanged={(next) => setMemories(next)}
+      />
 
       {/* Simple 1-Click AI Key Modal */}
       <ApiKeyModal

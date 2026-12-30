@@ -972,9 +972,10 @@ export function createVantaApp(
   const CHAT_ASSISTANT_MAP = new Map(CHAT_ASSISTANTS.map((a) => [a.id, a]));
 
   api.get('/chat/meta', async (c) => {
-    const [providerKeyMeta, killSwitch] = await Promise.all([
+    const [providerKeyMeta, killSwitch, memRow] = await Promise.all([
       vault.listAiProviderKeyMeta(),
       policy.getKillSwitchState(),
+      db.queryOne<{ cnt: unknown }>('SELECT COUNT(*) AS cnt FROM memory_records'),
     ]);
     return c.json({
       providers: aiRouter.listProviderStatuses(),
@@ -983,7 +984,57 @@ export function createVantaApp(
       killSwitchActive: killSwitch.active,
       masterKeyIsEphemeral: config.masterKeyIsEphemeral,
       postgresConfigured: config.postgresConfigured,
+      memoryCount: db.toNum(memRow?.cnt),
     });
+  });
+
+  // Restore non-secret browser-mirrored memories after a free-tier container cold restart.
+  // Secret & prompt-injection guards in MemoryService.create() remain strictly enforced.
+  api.post('/chat/memory/sync', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      memories?: Array<{ category?: string; title?: string; content?: string }>;
+    };
+    const items = Array.isArray(body.memories) ? body.memories.slice(0, 100) : [];
+    const existing = await memory.list({ limit: 200 });
+    const existingKeys = new Set(existing.map((m) => m.content.trim().toLowerCase()));
+    let restored = 0;
+
+    for (const item of items) {
+      const content = (item.content ?? '').trim();
+      if (content.length < 3 || content.length > 1200) continue;
+      if (existingKeys.has(content.toLowerCase())) continue;
+      const category =
+        item.category === 'personal' ||
+        item.category === 'business' ||
+        item.category === 'operational' ||
+        item.category === 'knowledge'
+          ? item.category
+          : 'personal';
+      const title = (item.title ?? '').trim().slice(0, 100) || content.slice(0, 60);
+      try {
+        await memory.create(
+          {
+            category,
+            title,
+            content,
+            statementType: 'user_instruction',
+            source: 'chat_persistent_memory_sync',
+            confidence: 0.9,
+            verificationStatus: 'unverified',
+            permissions: 'owner',
+            tags: ['chat-memory'],
+          },
+          c.get('user').id,
+        );
+        existingKeys.add(content.toLowerCase());
+        restored += 1;
+      } catch {
+        // Silently skip entries rejected by secret or injection guards
+      }
+    }
+
+    const updated = await memory.list({ limit: 200 });
+    return c.json({ restored, memories: updated });
   });
 
   api.get('/chat/conversations', async (c) => {
@@ -1182,6 +1233,74 @@ export function createVantaApp(
     );
     const history = historyRows.slice(-24);
 
+    // Auto-detect explicit "Remember ..." instructions and persist safely via MemoryService
+    let savedMemory: { id: string; title: string; content: string; category: string } | null = null;
+    const rememberMatch = content.match(
+      /^(?:(?:please|hey\s+vanta|vanta)[,\s]+)?(?:always\s+)?(?:remember(?:\s+that)?|don'?t\s+forget(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?|save\s+to\s+memory:?)\s+(.{6,600})$/i,
+    );
+    const rememberFact = rememberMatch?.[1]?.trim().replace(/[.]+$/, '') ?? '';
+    const looksLikeQuestion =
+      rememberFact.endsWith('?') || /^(?:when|what|why|how|who|where|did|do|does|if)\b/i.test(rememberFact);
+
+    if (rememberFact && !looksLikeQuestion) {
+      try {
+        const isBusiness = /\b(caravan|grant|funding|launch|budget|customer|partner|marketing|revenue|platform)\b/i.test(rememberFact);
+        const created = await memory.create(
+          {
+            category: isBusiness ? 'business' : 'personal',
+            title: rememberFact.slice(0, 64) + (rememberFact.length > 64 ? '…' : ''),
+            content: rememberFact,
+            statementType: 'user_instruction',
+            source: 'chat_remember_command',
+            confidence: 0.95,
+            verificationStatus: 'unverified',
+            permissions: 'owner',
+            tags: ['chat-memory'],
+          },
+          c.get('user').id,
+        );
+        savedMemory = {
+          id: created.id,
+          title: created.title,
+          content: created.content,
+          category: created.category,
+        };
+      } catch {
+        // Blocked by secret detector or prompt guard — continue normally without storing secrets
+      }
+    }
+
+    // Load persistent memories (personal + business + query-relevant) to inject into system prompt
+    const [coreMemories, queryMemories] = await Promise.all([
+      memory.list({ limit: 25 }),
+      content.length >= 4 ? memory.list({ query: content.slice(0, 100), limit: 8 }) : Promise.resolve([]),
+    ]);
+    const memoryMap = new Map<string, { category: string; title: string; content: string }>();
+    for (const m of [...queryMemories, ...coreMemories]) {
+      if (memoryMap.size >= 25) break;
+      if (!memoryMap.has(m.id)) {
+        memoryMap.set(m.id, { category: m.category, title: m.title, content: m.content });
+      }
+    }
+    const injectedMemories = Array.from(memoryMap.values());
+    let memoryBlock = '';
+    if (injectedMemories.length > 0) {
+      let totalChars = 0;
+      const lines: string[] = [];
+      for (const m of injectedMemories) {
+        const line = `- [${m.category}] ${m.title}: ${m.content.replace(/\s+/g, ' ').slice(0, 260)}`;
+        if (totalChars + line.length > 3500) break;
+        lines.push(line);
+        totalChars += line.length;
+      }
+      if (lines.length > 0) {
+        memoryBlock =
+          '\n\n=== PERSISTENT MEMORY (use naturally when relevant; never invent memories not listed here) ===\n' +
+          lines.join('\n') +
+          '\n=== END PERSISTENT MEMORY ===';
+      }
+    }
+
     // Auto-title conversation on first user message
     const isDefaultTitle = conv.title === 'New chat';
     const nextTitle = isDefaultTitle ? content.replace(/\s+/g, ' ').slice(0, 52) + (content.length > 52 ? '…' : '') : conv.title;
@@ -1195,13 +1314,23 @@ export function createVantaApp(
     };
     try {
       replyObj = await aiRouter.chat({
-        systemPrompt: assistant.systemPrompt,
+        systemPrompt: assistant.systemPrompt + memoryBlock,
         messages: history,
         preferredProvider: body.providerId ?? (conv.provider_id as AIProviderId | null) ?? undefined,
         preferredModel: body.model ?? conv.model ?? undefined,
       });
     } catch (err) {
       return c.json({ error: (err as Error).message || 'Could not reach AI provider.' }, 502);
+    }
+
+    // If no live AI key is connected yet, still confirm saved memory warmly!
+    if (replyObj.needsApiKey && savedMemory) {
+      replyObj = {
+        ...replyObj,
+        reply:
+          `Got it — I saved this to your **persistent memory**:\n\n> ${savedMemory.content}\n\n` +
+          'I will remember it across all future chats once you connect your AI key via **Add AI Key**.',
+      };
     }
 
     const assistantMsgId = uid();
@@ -1253,6 +1382,8 @@ export function createVantaApp(
         createdAt: assistantTs,
       },
       needsApiKey: replyObj.needsApiKey,
+      savedMemory,
+      usedMemoryCount: injectedMemories.length,
     });
   });
 

@@ -300,4 +300,90 @@ describe('VANTA ChatGPT-Style Chat API & Open-Preview Mode', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('auto-saves Remember commands, injects persistent memory across new chats, syncs non-secret memories, and blocks secrets', async () => {
+    const db = new SqliteAdapter(':memory:');
+    await seedDatabase(db);
+    const { app } = createVantaApp(makeConfig({ openPreview: true }), db, { startWorker: false });
+
+    // 1. Create chat #1 and tell VANTA to remember a preference (no AI key yet!)
+    const c1 = (await (await app.request('/api/v1/chat/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assistantId: 'vanta' }),
+    })).json()) as { conversation: { id: string } };
+
+    const remRes = await app.request(`/api/v1/chat/conversations/${c1.conversation.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Remember that I prefer concise bullet points for every answer' }),
+    });
+    assert.equal(remRes.status, 200);
+    const remJson = (await remRes.json()) as {
+      savedMemory: { id: string; content: string } | null;
+      assistantMessage: { content: string };
+    };
+    assert.ok(remJson.savedMemory);
+    assert.match(remJson.savedMemory.content, /concise bullet points/i);
+    assert.match(remJson.assistantMessage.content, /persistent memory/i);
+
+    // 2. Save mocked Gemini key & start a BRAND-NEW chat #2 -> verify memory injected in systemInstruction!
+    await app.request('/api/v1/ai/providers/gemini/key', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey: 'test-gemini-memory-key-0001', verifyNow: false }),
+    });
+    const c2 = (await (await app.request('/api/v1/chat/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assistantId: 'vanta' }),
+    })).json()) as { conversation: { id: string } };
+
+    const origFetch = globalThis.fetch;
+    let seenSystemPrompt = '';
+    try {
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { systemInstruction?: { parts?: Array<{ text?: string }> } };
+        seenSystemPrompt = body.systemInstruction?.parts?.[0]?.text ?? '';
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '- Point 1\n- Point 2' }] } }],
+            usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const qRes = await app.request(`/api/v1/chat/conversations/${c2.conversation.id}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'Summarize CARAVAN goals' }),
+      });
+      assert.equal(qRes.status, 200);
+      const qJson = (await qRes.json()) as { usedMemoryCount: number };
+      assert.ok(qJson.usedMemoryCount >= 1);
+      assert.match(seenSystemPrompt, /PERSISTENT MEMORY/);
+      assert.match(seenSystemPrompt, /concise bullet points/i);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 3. Test cold-restart sync endpoint restores new memory, deduplicates existing, and blocks secrets
+    const syncRes = await app.request('/api/v1/chat/memory/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        memories: [
+          { category: 'personal', title: 'Dup', content: 'I prefer concise bullet points for every answer' },
+          { category: 'business', title: 'Region', content: 'CARAVAN launches first in Nigeria' },
+          { category: 'personal', title: 'Bad Secret', content: 'sk-1234567890abcdefghijklmnop' },
+        ],
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+    const syncJson = (await syncRes.json()) as { restored: number; memories: Array<{ content: string }> };
+    assert.equal(syncJson.restored, 1);
+    assert.equal(syncJson.memories.some((m) => m.content.includes('launches first in Nigeria')), true);
+    assert.equal(syncJson.memories.some((m) => m.content.includes('sk-1234567890')), false);
+  });
 });
