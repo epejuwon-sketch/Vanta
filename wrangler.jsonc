@@ -1,0 +1,17 @@
+{
+  "name": "vanta",
+  "compatibility_date": "2026-12-30",
+  // Serves the built VANTA React/Vite frontend via Cloudflare Workers Static Assets.
+  // The Node.js backend (src/server/index.ts) uses @hono/node-server, node:sqlite / pg,
+  // node:fs migrations, and setInterval workers, so it must run on a Node.js host.
+  "assets": {
+    "directory": "./dist/client",
+    "not_found_handling": "single-page-application"
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}
