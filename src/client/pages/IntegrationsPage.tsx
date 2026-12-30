@@ -3,12 +3,14 @@ import {
   Activity,
   Database,
   FolderSearch,
+  Link2,
   Lock,
   Power,
   ShieldAlert,
   Sparkles,
   Unplug,
   X,
+  Zap,
 } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
 import { apiRequest, formatDateTime } from '../lib/api';
@@ -112,11 +114,27 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [repoInfo, setRepoInfo] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [quickSecret, setQuickSecret] = useState('');
+  const [quickTarget, setQuickTarget] = useState('auto');
+  const [showOAuthSetup, setShowOAuthSetup] = useState(false);
+  const [quickStatus, setQuickStatus] = useState<{
+    googleBundleConfigured: boolean;
+    googleServices: string[];
+    githubConfigured: boolean;
+    metaConfigured: boolean;
+    missingEnv: { google: string[]; github: string[]; meta: string[] };
+  } | null>(null);
 
   const load = async () => {
     setErrorMsg(null);
     const intgRes = await apiRequest<{ integrations: IntegrationRecord[] }>('/integrations');
     setIntegrations(intgRes.integrations);
+    try {
+      const qs = await apiRequest<NonNullable<typeof quickStatus>>('/integrations/quick-connect/status');
+      setQuickStatus(qs);
+    } catch {
+      setQuickStatus(null);
+    }
     try {
       const settingsRes = await apiRequest<{ providers: AIProviderStatus[] }>('/settings');
       setProviders(settingsRes.providers);
@@ -253,12 +271,57 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
     await load();
   };
 
+  const handleQuickPaste = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickSecret.trim()) return;
+    setBusyAction('quick-paste');
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string; label: string }>('/integrations/quick-connect', {
+        method: 'POST',
+        body: JSON.stringify({ secret: quickSecret.trim(), targetId: quickTarget }),
+      });
+      setQuickSecret('');
+      setQuickTarget('auto');
+      setNotice(res.message);
+      await load();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStartOAuth = async (kind: 'google_bundle' | 'github' | 'meta_ads') => {
+    setBusyAction(`oauth-${kind}`);
+    setNotice(null);
+    setErrorMsg(null);
+    const redirectUri = `${window.location.origin}/integrations/oauth/callback`;
+    try {
+      const endpoint =
+        kind === 'google_bundle'
+          ? '/integrations/oauth/google-bundle/begin'
+          : `/integrations/${kind}/oauth/begin`;
+      const res = await apiRequest<{ authorizationUrl: string }>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ redirectUri }),
+      });
+      window.location.href = res.authorizationUrl;
+    } catch (err) {
+      setShowOAuthSetup(true);
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Integrations & Readiness</h1>
-          <p className="text-sm text-slate-500">
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">Integrations & Readiness</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
             Truthful configuration, connection, health, and verification states. Zero secrets exposed.
           </p>
         </div>
@@ -267,7 +330,7 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
             type="button"
             disabled={busyAction === 'probes'}
             onClick={() => void runDueProbes()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 px-3.5 py-2 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 disabled:opacity-50"
           >
             <Activity className="h-3.5 w-3.5" /> {busyAction === 'probes' ? 'Probing...' : 'Run Health Probes'}
           </button>
@@ -275,15 +338,158 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
       </header>
 
       {notice && (
-        <div className="rounded-xl border border-sky-200 bg-sky-50/90 px-4 py-2.5 text-xs text-sky-900">{notice}</div>
+        <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/90 dark:bg-sky-950/70 px-4 py-2.5 text-xs text-sky-900 dark:text-sky-200">{notice}</div>
       )}
       {errorMsg && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs text-rose-800">{errorMsg}</div>
+        <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/90 dark:bg-rose-950/70 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-200">{errorMsg}</div>
       )}
       {repoInfo && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 text-xs text-emerald-900 font-mono-tech">
+        <div className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/90 dark:bg-emerald-950/70 px-4 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 font-mono-tech">
           {repoInfo}
         </div>
+      )}
+
+      {/* Quick Connect: 1-Click Account Bundles + Smart Auto-Detect Paste */}
+      {canManage && (
+        <section className="glass-panel rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                <Zap className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                Quick Connect (fastest way to link)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                No single link exists for every unrelated company — each platform requires its own approval for security.
+                Use one <strong>Google Sign-In</strong> to cover <strong>Gmail + Calendar + Google Ads</strong> together, or paste any key below and VANTA auto-detects where it belongs.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOAuthSetup((v) => !v)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white/70 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              {showOAuthSetup ? 'Hide setup' : 'One-time OAuth setup'}
+            </button>
+          </div>
+
+          {/* 1-Click OAuth Bundle Buttons */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <button
+              type="button"
+              disabled={busyAction === 'oauth-google_bundle'}
+              onClick={() => void handleStartOAuth('google_bundle')}
+              className="flex items-center justify-between gap-2 rounded-xl border border-sky-200/80 dark:border-sky-800/80 bg-white/85 dark:bg-slate-900/80 px-3.5 py-2.5 text-left hover:border-sky-400 hover:bg-sky-50/70 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+            >
+              <div>
+                <p className="text-xs font-semibold text-slate-900 dark:text-white">Connect Google Account</p>
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400">Gmail · Calendar · Google Ads (1 link)</p>
+              </div>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  quickStatus?.googleBundleConfigured
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                    : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                }`}
+              >
+                {quickStatus?.googleBundleConfigured ? 'Ready' : 'Needs ID'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busyAction === 'oauth-github'}
+              onClick={() => void handleStartOAuth('github')}
+              className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-slate-700 bg-white/85 dark:bg-slate-900/80 px-3.5 py-2.5 text-left hover:border-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+            >
+              <div>
+                <p className="text-xs font-semibold text-slate-900 dark:text-white">Connect GitHub</p>
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400">Read-only account & repos</p>
+              </div>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  quickStatus?.githubConfigured
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                    : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                }`}
+              >
+                {quickStatus?.githubConfigured ? 'Ready' : 'Needs ID'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busyAction === 'oauth-meta_ads'}
+              onClick={() => void handleStartOAuth('meta_ads')}
+              className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-slate-700 bg-white/85 dark:bg-slate-900/80 px-3.5 py-2.5 text-left hover:border-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+            >
+              <div>
+                <p className="text-xs font-semibold text-slate-900 dark:text-white">Connect Meta Ads</p>
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400">Read-only campaign metrics</p>
+              </div>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  quickStatus?.metaConfigured
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                    : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                }`}
+              >
+                {quickStatus?.metaConfigured ? 'Ready' : 'Needs ID'}
+              </span>
+            </button>
+          </div>
+
+          {showOAuthSetup && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/70 p-3 text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+              <p className="font-semibold text-slate-800 dark:text-white">To enable 1-click sign-in buttons, add these once in your server env vars:</p>
+              <p className="font-mono text-[10.5px]">• Google (covers Gmail + Calendar + Ads): GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET</p>
+              <p className="font-mono text-[10.5px]">• GitHub: GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET</p>
+              <p className="font-mono text-[10.5px]">• Meta Ads: META_APP_ID, META_APP_SECRET</p>
+              <p className="font-mono text-[10.5px] text-sky-700 dark:text-sky-400">
+                Callback URL: {typeof window !== 'undefined' ? `${window.location.origin}/integrations/oauth/callback` : '/integrations/oauth/callback'}
+              </p>
+            </div>
+          )}
+
+          {/* Smart Auto-Detect Single Paste Box */}
+          <form onSubmit={(e) => void handleQuickPaste(e)} className="flex flex-col sm:flex-row gap-2">
+            <div className="relative flex-1">
+              <Link2 className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="password"
+                value={quickSecret}
+                onChange={(e) => setQuickSecret(e.target.value)}
+                placeholder="Or paste any API key / token once (Gemini, OpenAI, Anthropic, GitHub, Supabase, Meta)…"
+                autoComplete="off"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900 py-2 pl-9 pr-3 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 outline-none focus:border-sky-400"
+              />
+            </div>
+            <select
+              value={quickTarget}
+              onChange={(e) => setQuickTarget(e.target.value)}
+              aria-label="Service target"
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900 px-3 py-2 text-xs text-slate-700 dark:text-slate-200 outline-none focus:border-sky-400"
+            >
+              <option value="auto">Auto-detect</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="github">GitHub</option>
+              <option value="supabase">Supabase</option>
+              <option value="cloudflare">Cloudflare</option>
+              <option value="vercel">Vercel</option>
+              <option value="metricool">Metricool</option>
+              <option value="meta_ads">Meta Ads</option>
+              <option value="caravan_api">CARAVAN API</option>
+            </select>
+            <button
+              type="submit"
+              disabled={!quickSecret.trim() || busyAction === 'quick-paste'}
+              className="rounded-xl bg-slate-900 dark:bg-sky-500 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-sky-400 disabled:opacity-50 transition-colors"
+            >
+              {busyAction === 'quick-paste' ? 'Linking…' : 'Link'}
+            </button>
+          </form>
+        </section>
       )}
 
       {/* AI Provider Readiness Panel */}

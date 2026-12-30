@@ -836,6 +836,119 @@ export function createVantaApp(
     return c.json(res);
   });
 
+  // Quick Connect: 1-click Google bundle (Gmail + Calendar + Ads) & smart auto-detect token paste
+  api.get('/integrations/quick-connect/status', (c) => {
+    return c.json(oauth.getQuickConnectStatus());
+  });
+
+  api.post('/integrations/oauth/google-bundle/begin', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      const body = (await c.req.json()) as { redirectUri?: string };
+      if (!body.redirectUri) return c.json({ error: 'redirectUri is required.' }, 400);
+      return c.json(await oauth.beginGoogleBundle({ userId: c.get('user').id, redirectUri: body.redirectUri }));
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
+  api.post('/integrations/oauth/google-bundle/callback', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      const body = (await c.req.json()) as { code?: string; state?: string };
+      if (!body.code || !body.state) return c.json({ error: 'code and state are required.' }, 400);
+      return c.json(await oauth.handleGoogleBundleCallback({ code: body.code, state: body.state, userId: c.get('user').id }));
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
+  api.post('/integrations/quick-connect', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    try {
+      const body = (await c.req.json()) as { secret?: string; targetId?: string };
+      const raw = (body.secret ?? '').trim();
+      if (raw.length < 8) {
+        return c.json({ error: 'Paste a valid API key, access token, or HTTPS endpoint.' }, 400);
+      }
+
+      // Auto-detect service strictly by known official key/token prefixes
+      let detectedTarget = (body.targetId ?? '').trim().toLowerCase();
+      let detectedKind: 'ai' | 'integration' = 'integration';
+      let detectedLabel = '';
+
+      if (!detectedTarget || detectedTarget === 'auto') {
+        if (/^AIza[0-9A-Za-z_-]{20,}$/.test(raw)) {
+          detectedTarget = 'gemini';
+          detectedKind = 'ai';
+          detectedLabel = 'Google Gemini';
+        } else if (/^sk-ant-[0-9A-Za-z_-]{20,}$/.test(raw)) {
+          detectedTarget = 'anthropic';
+          detectedKind = 'ai';
+          detectedLabel = 'Anthropic Claude';
+        } else if (/^sk-(?:proj-)?[0-9A-Za-z_-]{20,}$/.test(raw)) {
+          detectedTarget = 'openai';
+          detectedKind = 'ai';
+          detectedLabel = 'OpenAI';
+        } else if (/^(?:ghp_|github_pat_|gho_)[0-9A-Za-z_]{16,}$/.test(raw)) {
+          detectedTarget = 'github';
+          detectedKind = 'integration';
+          detectedLabel = 'GitHub';
+        } else if (/^sbp_[0-9A-Za-z]{16,}$/.test(raw)) {
+          detectedTarget = 'supabase';
+          detectedKind = 'integration';
+          detectedLabel = 'Supabase';
+        } else if (/^EAA[0-9A-Za-z]{20,}$/.test(raw)) {
+          detectedTarget = 'meta_ads';
+          detectedKind = 'integration';
+          detectedLabel = 'Meta Ads';
+        } else {
+          return c.json(
+            {
+              error:
+                'Could not auto-detect this key format. Pick the service from the dropdown beside the paste box and try again.',
+              needsSelection: true,
+            },
+            400,
+          );
+        }
+      } else if (detectedTarget === 'gemini' || detectedTarget === 'openai' || detectedTarget === 'anthropic') {
+        detectedKind = 'ai';
+        detectedLabel =
+          detectedTarget === 'gemini' ? 'Google Gemini' : detectedTarget === 'openai' ? 'OpenAI' : 'Anthropic Claude';
+      } else {
+        detectedLabel = detectedTarget;
+      }
+
+      if (detectedKind === 'ai' && (detectedTarget === 'gemini' || detectedTarget === 'openai' || detectedTarget === 'anthropic')) {
+        await vault.storeAiProviderKey(detectedTarget, raw, c.get('user').id);
+        aiRouter.setProviderApiKey(detectedTarget, raw);
+        let verification = null;
+        if (detectedTarget === 'gemini' && !(await policy.getKillSwitchState()).active) {
+          verification = await aiRouter.verifyProviderLive('gemini', c.get('user').id, {
+            mode: 'metadata_health_check',
+          });
+        }
+        return c.json({
+          ok: true,
+          kind: 'ai',
+          targetId: detectedTarget,
+          label: detectedLabel,
+          verification,
+          message: `${detectedLabel} connected and encrypted in your vault.`,
+        });
+      }
+
+      await vault.storeCredentials(detectedTarget, { token: raw }, ['read'], c.get('user').id);
+      return c.json({
+        ok: true,
+        kind: 'integration',
+        targetId: detectedTarget,
+        label: detectedLabel,
+        message: `${detectedLabel} token encrypted in your vault (read-only). Run a Health Probe to verify live access.`,
+      });
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
   // OAuth 2.0 lifecycle (read-only scopes only in v0.3)
   api.post('/integrations/:id/oauth/begin', requireRole(['owner', 'adult_authorizer']), async (c) => {
     try {

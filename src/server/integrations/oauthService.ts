@@ -109,6 +109,174 @@ export class OAuthLifecycleService {
     return null;
   }
 
+  public getQuickConnectStatus(): {
+    googleBundleConfigured: boolean;
+    googleServices: string[];
+    githubConfigured: boolean;
+    metaConfigured: boolean;
+    missingEnv: { google: string[]; github: string[]; meta: string[] };
+  } {
+    const googleConfigured = Boolean(this.oauthClients.googleClientId && this.oauthClients.googleClientSecret);
+    const githubConfigured = Boolean(this.oauthClients.githubClientId && this.oauthClients.githubClientSecret);
+    const metaConfigured = Boolean(this.oauthClients.metaAppId && this.oauthClients.metaAppSecret);
+    return {
+      googleBundleConfigured: googleConfigured,
+      googleServices: ['gmail', 'google_calendar', 'google_ads'],
+      githubConfigured,
+      metaConfigured,
+      missingEnv: {
+        google: googleConfigured ? [] : ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+        github: githubConfigured ? [] : ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+        meta: metaConfigured ? [] : ['META_APP_ID', 'META_APP_SECRET'],
+      },
+    };
+  }
+
+  public async beginGoogleBundle(params: {
+    userId: string;
+    redirectUri: string;
+  }): Promise<{ authorizationUrl: string; state: string; scopes: string[]; services: string[]; expiresAt: string }> {
+    const client = this.getClientCredentials('gmail');
+    if (!client) {
+      throw new Error(
+        'One-click Google Sign-In needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET set once on the server.',
+      );
+    }
+    const parsedRedirect = new URL(params.redirectUri);
+    if (parsedRedirect.protocol !== 'https:' && parsedRedirect.hostname !== 'localhost' && parsedRedirect.hostname !== '127.0.0.1') {
+      throw new Error('OAuth redirect_uri must use HTTPS (or localhost for local development).');
+    }
+
+    const services = ['gmail', 'google_calendar', 'google_ads'];
+    const scopes = Array.from(
+      new Set(services.flatMap((id) => OAUTH_PROVIDER_SPECS[id]?.readonlyScopes ?? [])),
+    );
+    const state = crypto.randomBytes(32).toString('base64url');
+    const stateHash = hashToken(state);
+    const { verifier, challenge } = generatePkcePair();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+    await this.db.execute(
+      `INSERT INTO oauth_states (
+         state_hash, integration_id, user_id, code_verifier, redirect_uri, requested_scopes, expires_at, created_at
+       ) VALUES (?, 'gmail', ?, ?, ?, ?, ?, ?)`,
+      [stateHash, params.userId, verifier, params.redirectUri, JSON.stringify(scopes), expiresAt, nowIso()],
+    );
+
+    const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    url.searchParams.set('client_id', client.clientId);
+    url.searchParams.set('redirect_uri', params.redirectUri);
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('scope', scopes.join(' '));
+    url.searchParams.set('state', state);
+    url.searchParams.set('code_challenge', challenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+    url.searchParams.set('access_type', 'offline');
+    url.searchParams.set('prompt', 'consent');
+
+    await recordAuditEvent(this.db, {
+      actorId: params.userId,
+      actorType: 'user',
+      action: 'oauth.bundle_begin',
+      resourceType: 'integration',
+      resourceId: 'gmail',
+      outcome: 'pending',
+      metadata: { services, scopes, pkce: true },
+    });
+
+    return { authorizationUrl: url.toString(), state, scopes, services, expiresAt };
+  }
+
+  public async handleGoogleBundleCallback(params: {
+    code: string;
+    state: string;
+    userId: string;
+  }): Promise<{ services: string[]; authenticated: boolean; expiresAt: string | null }> {
+    const client = this.getClientCredentials('gmail');
+    if (!client) throw new Error('GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not configured on the server.');
+
+    const stateHash = hashToken(params.state);
+    const now = nowIso();
+    const stateRow = await this.db.transaction(async (tx) => {
+      const row = await tx.queryOne<{
+        state_hash: string;
+        integration_id: string;
+        user_id: string;
+        code_verifier: string;
+        redirect_uri: string;
+        requested_scopes: unknown;
+        used_at: unknown;
+        expires_at: unknown;
+      }>('SELECT * FROM oauth_states WHERE state_hash = ?', [stateHash]);
+      if (!row) throw new Error('Invalid OAuth state.');
+      if (row.integration_id !== 'gmail') throw new Error('OAuth state mismatch.');
+      if (row.user_id !== params.userId) throw new Error('OAuth state belongs to a different user.');
+      if (row.used_at) throw new Error('OAuth state already used.');
+      if (String(row.expires_at) <= now) throw new Error('OAuth state expired.');
+      const requestedScopesRaw =
+        typeof row.requested_scopes === 'string'
+          ? (JSON.parse(row.requested_scopes) as unknown)
+          : row.requested_scopes;
+      const requestedScopes = Array.isArray(requestedScopesRaw)
+        ? requestedScopesRaw.map((s) => String(s))
+        : [];
+      const requiredScopes = ['gmail', 'google_calendar', 'google_ads'].flatMap(
+        (id) => OAUTH_PROVIDER_SPECS[id]?.readonlyScopes ?? [],
+      );
+      if (!requiredScopes.every((s) => requestedScopes.includes(s))) {
+        throw new Error('OAuth state was not issued for the Google account bundle.');
+      }
+      await tx.execute('UPDATE oauth_states SET used_at = ? WHERE state_hash = ?', [now, stateHash]);
+      return row;
+    });
+
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: params.code,
+      redirect_uri: stateRow.redirect_uri,
+      client_id: client.clientId,
+      client_secret: client.clientSecret,
+      code_verifier: stateRow.code_verifier,
+    });
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: form.toString(),
+      redirect: 'error',
+    });
+    if (!res.ok) throw new Error(`Google OAuth token exchange failed (HTTP ${res.status}).`);
+    const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+    if (!data.access_token) throw new Error('Google OAuth returned no access_token.');
+
+    const tokenExpiresAt =
+      typeof data.expires_in === 'number' && data.expires_in > 0
+        ? new Date(Date.now() + data.expires_in * 1000).toISOString()
+        : null;
+    const creds: Record<string, string> = { access_token: data.access_token };
+    if (data.refresh_token) creds.refresh_token = data.refresh_token;
+
+    const services = ['gmail', 'google_calendar', 'google_ads'];
+    for (const id of services) {
+      const scopes = OAUTH_PROVIDER_SPECS[id]?.readonlyScopes ?? [];
+      await this.vault.storeCredentials(id, creds, scopes, params.userId, {
+        tokenExpiresAt,
+        verifiedAuthenticated: true,
+      });
+    }
+
+    await recordAuditEvent(this.db, {
+      actorId: params.userId,
+      actorType: 'user',
+      action: 'oauth.bundle_connected',
+      resourceType: 'integration',
+      resourceId: 'google_bundle',
+      outcome: 'success',
+      metadata: { services, hasRefreshToken: Boolean(data.refresh_token), expiresAt: tokenExpiresAt },
+    });
+
+    return { services, authenticated: true, expiresAt: tokenExpiresAt };
+  }
+
   public async beginAuthorization(params: {
     integrationId: string;
     userId: string;
