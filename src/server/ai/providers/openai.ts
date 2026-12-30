@@ -85,6 +85,7 @@ export class OpenAIProvider implements AIProviderAdapter {
   public async generateChat(request: {
     systemPrompt: string;
     messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    attachments?: Array<{ name: string; mimeType: string; sizeBytes: number; base64Data: string }>;
     model?: string;
     temperature?: number;
     maxTokens?: number;
@@ -98,6 +99,28 @@ export class OpenAIProvider implements AIProviderAdapter {
     const timeoutMs = request.timeoutMs ?? 25_000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const sliced = request.messages.slice(-24);
+    const formattedMessages = sliced.map((m, idx) => {
+      const isLastUser = idx === sliced.length - 1 && m.role === 'user';
+      if (!isLastUser || !request.attachments?.length) {
+        return { role: m.role, content: m.content.slice(0, 16_000) };
+      }
+      const parts: Array<Record<string, unknown>> = [{ type: 'text', text: m.content.slice(0, 16_000) }];
+      for (const att of request.attachments.slice(0, 4)) {
+        if (att.mimeType.startsWith('image/')) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${att.mimeType};base64,${att.base64Data}` },
+          });
+        } else if (att.mimeType.startsWith('text/') || att.mimeType === 'application/json') {
+          const decoded = Buffer.from(att.base64Data, 'base64').toString('utf8').slice(0, 20_000);
+          parts.push({ type: 'text', text: `\n[Attached file: ${att.name}]\n${decoded}` });
+        } else {
+          parts.push({ type: 'text', text: `\n[Attached file: ${att.name} (${att.mimeType})]` });
+        }
+      }
+      return { role: m.role, content: parts };
+    });
     try {
       const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -109,13 +132,7 @@ export class OpenAIProvider implements AIProviderAdapter {
           model,
           temperature: request.temperature ?? 0.5,
           max_tokens: Math.min(4096, request.maxTokens ?? 2048),
-          messages: [
-            { role: 'system', content: request.systemPrompt },
-            ...request.messages.slice(-24).map((m) => ({
-              role: m.role,
-              content: m.content.slice(0, 16_000),
-            })),
-          ],
+          messages: [{ role: 'system', content: request.systemPrompt }, ...formattedMessages],
         }),
         redirect: 'error',
         signal: controller.signal,

@@ -20,6 +20,11 @@ import {
 import { PolicyEngine } from './policy/policyEngine.js';
 import { AIRouter } from './ai/router.js';
 import type { AIProviderAdapter } from './ai/providerTypes.js';
+import {
+  searchWebSourcesAndPhotos,
+  type RelatedImageItem,
+  type WebSourceItem,
+} from './ai/webLookup.js';
 import { IntegrationsVault } from './integrations/vault.js';
 import { OAuthLifecycleService } from './integrations/oauthService.js';
 import { IntegrationHealthProbeRunner } from './integrations/healthProbe.js';
@@ -1095,6 +1100,107 @@ export function createVantaApp(
     );
   });
 
+  const ALLOWED_CHAT_MIME_PREFIXES = ['image/', 'audio/', 'video/', 'text/'];
+  const ALLOWED_CHAT_MIME_EXACT = new Set([
+    'application/pdf',
+    'application/json',
+    'application/javascript',
+    'application/xml',
+  ]);
+  const MAX_CHAT_ATTACHMENTS = 4;
+  const MAX_CHAT_ATTACHMENT_B64_CHARS = 7_000_000; // ~5 MB binary
+
+  function sanitizeAttachments(raw: unknown): Array<{
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    base64Data: string;
+  }> {
+    if (!Array.isArray(raw)) return [];
+    const out: Array<{ name: string; mimeType: string; sizeBytes: number; base64Data: string }> = [];
+    for (const item of raw.slice(0, MAX_CHAT_ATTACHMENTS)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const name = String(obj.name ?? 'attachment').trim().slice(0, 120).replace(/[\r\n]/g, '') || 'attachment';
+      const mimeType = String(obj.mimeType ?? '').trim().toLowerCase().slice(0, 100);
+      const allowed =
+        ALLOWED_CHAT_MIME_PREFIXES.some((p) => mimeType.startsWith(p)) || ALLOWED_CHAT_MIME_EXACT.has(mimeType);
+      if (!allowed) continue;
+      let base64Data = String(obj.base64Data ?? '').trim();
+      const commaIdx = base64Data.indexOf(',');
+      if (base64Data.startsWith('data:') && commaIdx !== -1) {
+        base64Data = base64Data.slice(commaIdx + 1);
+      }
+      if (!base64Data || base64Data.length > MAX_CHAT_ATTACHMENT_B64_CHARS) continue;
+      const sizeBytes = Math.max(0, Math.floor(Number(obj.sizeBytes) || (base64Data.length * 3) / 4));
+      out.push({ name, mimeType, sizeBytes, base64Data });
+    }
+    return out;
+  }
+
+  function toStoredAttachments(
+    items: Array<{ name: string; mimeType: string; sizeBytes: number; base64Data: string }>,
+  ) {
+    return items.map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType,
+      sizeBytes: a.sizeBytes,
+      kind: a.mimeType.startsWith('image/')
+        ? 'image'
+        : a.mimeType.startsWith('audio/')
+          ? 'audio'
+          : a.mimeType.startsWith('video/')
+            ? 'video'
+            : 'file',
+      // Keep stored previews bounded so SQLite stays fast
+      previewDataUrl:
+        a.mimeType.startsWith('image/') && a.base64Data.length <= 450_000
+          ? `data:${a.mimeType};base64,${a.base64Data}`
+          : null,
+    }));
+  }
+
+  function shouldAutoSearchWeb(prompt: string): boolean {
+    const clean = prompt.trim().toLowerCase();
+    if (clean.length < 6) return false;
+    if (/^(hi|hello|hey|yo|thanks|thank you|ok|okay|cool|great|good morning|good evening)\b/.test(clean)) {
+      return false;
+    }
+    if (/^(please\s+|hey vanta[,\s]+|vanta[,\s]+)?(remember|don't forget|save to memory)\b/.test(clean)) {
+      return false;
+    }
+    return /\b(search|website|websites|source|sources|link|links|picture|pictures|photo|photos|image|images|news|latest|today|2025|2026|who is|what is|where is|tell me about|show me|find|look up|history of|explain|guide|grant|grants|scholarship|fellowship|funding|accelerator|nigeria|africa|company|startup|city|country)\b/.test(
+      clean,
+    );
+  }
+
+  function parseImageGenPrompt(prompt: string): string | null {
+    const m = prompt
+      .trim()
+      .match(
+        /^(?:please\s+|can you\s+|hey vanta[,\s]+|vanta[,\s]+)?(?:generate|create|draw|make|design|paint|render|illustrate)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|illustration|artwork|logo|poster|banner|diagram|graphic|wallpaper|icon)\s+(?:of|for|showing|with|depicting)\s+(.{3,500})$/i,
+      );
+    return m?.[1]?.trim() ?? null;
+  }
+
+  function parseSafeJson<T>(raw: unknown, fallback: T): T {
+    if (!raw || typeof raw !== 'string') return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
+  const FILE_GENERATION_INSTRUCTION =
+    '\n\n=== FILE GENERATION & GROUNDING ===\n' +
+    'Whenever the user asks you to create, generate, write, build, export, or give them a downloadable file (e.g. HTML, CSS, JS, TS, Python, JSON, CSV, Markdown, TXT, SVG, pitch deck outline, report, checklist), put the COMPLETE file contents inside a fenced code block formatted EXACTLY like:\n' +
+    '```file:descriptive-name.ext\n' +
+    '<complete file contents here>\n' +
+    '```\n' +
+    'Use a clean filename with the right extension. VANTA automatically turns ```file:...``` blocks into 1-click downloadable & previewable file cards.\n' +
+    'Never invent fake URLs, fake citations, or fake generated images.';
+
   api.get('/chat/conversations/:id', async (c) => {
     const id = c.req.param('id');
     const conv = await db.queryOne<{
@@ -1117,9 +1223,12 @@ export function createVantaApp(
       model: string | null;
       latency_ms: unknown;
       needs_api_key: unknown;
+      attachments_json?: string | null;
+      sources_json?: string | null;
+      media_json?: string | null;
       created_at: unknown;
     }>(
-      'SELECT id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, created_at FROM chat_messages WHERE conversation_id = ? ORDER BY created_at ASC',
+      'SELECT id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, attachments_json, sources_json, media_json, created_at FROM chat_messages WHERE conversation_id = ? ORDER BY created_at ASC',
       [id],
     );
     return c.json({
@@ -1142,6 +1251,9 @@ export function createVantaApp(
         model: m.model,
         latencyMs: m.latency_ms === null || m.latency_ms === undefined ? null : db.toNum(m.latency_ms),
         needsApiKey: db.fromBool(m.needs_api_key),
+        attachments: parseSafeJson(m.attachments_json, []),
+        sources: parseSafeJson(m.sources_json, null),
+        media: parseSafeJson(m.media_json, []),
         createdAt: db.toIso(m.created_at),
       })),
     });
@@ -1187,6 +1299,106 @@ export function createVantaApp(
     return c.json({ ok: true });
   });
 
+  api.post('/chat/media/generate', async (c) => {
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'Image generation is paused while the emergency stop is active.' }, 409);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      prompt?: string;
+      conversationId?: string;
+    };
+    const prompt = (body.prompt ?? '').trim();
+    if (!prompt) return c.json({ error: 'Please describe the image you want to create.' }, 400);
+    if (prompt.length > 2000) return c.json({ error: 'Image prompt is too long (max 2,000 characters).' }, 400);
+
+    try {
+      const generated = await aiRouter.generateImage(prompt);
+      const mediaItem = {
+        kind: 'image' as const,
+        mimeType: generated.mimeType,
+        dataUrl: generated.dataUrl,
+        prompt,
+        model: generated.model,
+        caption: generated.caption || undefined,
+      };
+      if (body.conversationId) {
+        const conv = await db.queryOne<{ id: string; title: string }>(
+          'SELECT id, title FROM chat_conversations WHERE id = ?',
+          [body.conversationId],
+        );
+        if (conv) {
+          const userMsgId = uid();
+          const assistantMsgId = uid();
+          const ts = nowIso();
+          const userText = `Generate an image: ${prompt}`;
+          const assistantText = generated.caption || `Generated image for **${prompt.slice(0, 120)}**.`;
+          await db.execute(
+            `INSERT INTO chat_messages (id, conversation_id, role, content, assistant_id, needs_api_key, created_at)
+             VALUES (?, ?, 'user', ?, 'vanta', ?, ?)`,
+            [userMsgId, conv.id, userText, db.toBool(false), ts],
+          );
+          await db.execute(
+            `INSERT INTO chat_messages (id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, media_json, created_at)
+             VALUES (?, ?, 'assistant', ?, 'vanta', 'gemini', ?, ?, ?, ?, ?)`,
+            [
+              assistantMsgId,
+              conv.id,
+              assistantText,
+              generated.model,
+              generated.latencyMs,
+              db.toBool(false),
+              JSON.stringify([mediaItem]),
+              ts,
+            ],
+          );
+          const nextTitle = conv.title === 'New chat' ? `Image: ${prompt.slice(0, 44)}` : conv.title;
+          await db.execute('UPDATE chat_conversations SET title = ?, updated_at = ? WHERE id = ?', [
+            nextTitle,
+            ts,
+            conv.id,
+          ]);
+          return c.json({
+            media: mediaItem,
+            conversationTitle: nextTitle,
+            userMessage: {
+              id: userMsgId,
+              conversationId: conv.id,
+              role: 'user',
+              content: userText,
+              assistantId: 'vanta',
+              providerId: null,
+              model: null,
+              latencyMs: null,
+              needsApiKey: false,
+              attachments: [],
+              sources: null,
+              media: [],
+              createdAt: ts,
+            },
+            assistantMessage: {
+              id: assistantMsgId,
+              conversationId: conv.id,
+              role: 'assistant',
+              content: assistantText,
+              assistantId: 'vanta',
+              providerId: 'gemini',
+              model: generated.model,
+              latencyMs: generated.latencyMs,
+              needsApiKey: false,
+              attachments: [],
+              sources: null,
+              media: [mediaItem],
+              createdAt: ts,
+            },
+          });
+        }
+      }
+      return c.json({ media: mediaItem });
+    } catch (err) {
+      return c.json({ error: (err as Error).message || 'Could not generate image.' }, 502);
+    }
+  });
+
   api.post('/chat/conversations/:id/messages', async (c) => {
     const convId = c.req.param('id');
     const conv = await db.queryOne<{ id: string; title: string; assistant_id: string; provider_id: string | null; model: string | null }>(
@@ -1202,10 +1414,17 @@ export function createVantaApp(
       assistantId?: string;
       providerId?: AIProviderId;
       model?: string;
+      attachments?: unknown;
+      webSearch?: boolean | 'auto';
     };
-    const content = (body.content ?? '').trim();
+    const attachments = sanitizeAttachments(body.attachments);
+    const rawContent = (body.content ?? '').trim();
+    const content =
+      rawContent || (attachments.length > 0 ? `Please analyze the attached file${attachments.length > 1 ? 's' : ''}.` : '');
     if (!content) return c.json({ error: 'Message cannot be empty.' }, 400);
     if (content.length > 16_000) return c.json({ error: 'Message is too long (max 16,000 characters).' }, 400);
+
+    const storedAttachments = toStoredAttachments(attachments);
 
     const assistantId = CHAT_ASSISTANT_MAP.has(body.assistantId ?? '')
       ? (body.assistantId as string)
@@ -1222,9 +1441,17 @@ export function createVantaApp(
     const userMsgId = uid();
     const userTs = nowIso();
     await db.execute(
-      `INSERT INTO chat_messages (id, conversation_id, role, content, assistant_id, needs_api_key, created_at)
-       VALUES (?, ?, 'user', ?, ?, ?, ?)`,
-      [userMsgId, convId, content, assistantId, db.toBool(false), userTs],
+      `INSERT INTO chat_messages (id, conversation_id, role, content, assistant_id, needs_api_key, attachments_json, created_at)
+       VALUES (?, ?, 'user', ?, ?, ?, ?, ?)`,
+      [
+        userMsgId,
+        convId,
+        content,
+        assistantId,
+        db.toBool(false),
+        storedAttachments.length > 0 ? JSON.stringify(storedAttachments) : null,
+        userTs,
+      ],
     );
 
     const historyRows = await db.query<{ role: 'user' | 'assistant'; content: string }>(
@@ -1305,22 +1532,91 @@ export function createVantaApp(
     const isDefaultTitle = conv.title === 'New chat';
     const nextTitle = isDefaultTitle ? content.replace(/\s+/g, ' ').slice(0, 52) + (content.length > 52 ? '…' : '') : conv.title;
 
+    // Check explicit image-generation intent first
+    const imagePrompt = attachments.length === 0 ? parseImageGenPrompt(content) : null;
+    const generatedMedia: Array<{
+      kind: 'image';
+      mimeType: string;
+      dataUrl: string;
+      prompt: string;
+      model: string;
+      caption?: string;
+    }> = [];
+    let imageGenNotice: string | null = null;
+    if (imagePrompt) {
+      try {
+        const gen = await aiRouter.generateImage(imagePrompt);
+        generatedMedia.push({
+          kind: 'image',
+          mimeType: gen.mimeType,
+          dataUrl: gen.dataUrl,
+          prompt: imagePrompt,
+          model: gen.model,
+          caption: gen.caption || undefined,
+        });
+      } catch (err) {
+        imageGenNotice = (err as Error).message || 'Image generation is unavailable on the current API key.';
+      }
+    }
+
+    const doWebSearch =
+      body.webSearch === true || (body.webSearch !== false && shouldAutoSearchWeb(content));
+
     let replyObj: {
       reply: string;
       provider: AIProviderId;
       model: string;
       latencyMs: number;
       needsApiKey: boolean;
+      sources: WebSourceItem[];
+      searchQueries: string[];
     };
-    try {
-      replyObj = await aiRouter.chat({
-        systemPrompt: assistant.systemPrompt + memoryBlock,
+    let webLookupResult: {
+      sources: WebSourceItem[];
+      images: RelatedImageItem[];
+      searchQueries: string[];
+    } = { sources: [], images: [], searchQueries: [] };
+
+    if (generatedMedia.length > 0) {
+      replyObj = {
+        reply:
+          generatedMedia[0]?.caption ||
+          `Here's the image I generated for **${imagePrompt?.slice(0, 120)}**.`,
+        provider: 'gemini',
+        model: generatedMedia[0]?.model ?? 'gemini-nano-banana-3',
+        latencyMs: 0,
+        needsApiKey: false,
+        sources: [],
+        searchQueries: [],
+      };
+    } else {
+      const lookupPromise = doWebSearch
+        ? searchWebSourcesAndPhotos(imagePrompt ?? content, 4500)
+        : Promise.resolve({ sources: [], images: [], searchQueries: [] });
+      const chatPromise = aiRouter.chat({
+        systemPrompt: assistant.systemPrompt + FILE_GENERATION_INSTRUCTION + memoryBlock,
         messages: history,
+        attachments,
+        enableWebSearch: doWebSearch,
         preferredProvider: body.providerId ?? (conv.provider_id as AIProviderId | null) ?? undefined,
         preferredModel: body.model ?? conv.model ?? undefined,
       });
-    } catch (err) {
-      return c.json({ error: (err as Error).message || 'Could not reach AI provider.' }, 502);
+
+      const [lookupSettled, chatSettled] = await Promise.allSettled([lookupPromise, chatPromise]);
+      if (lookupSettled.status === 'fulfilled') {
+        webLookupResult = lookupSettled.value;
+      }
+      if (chatSettled.status === 'rejected') {
+        return c.json({ error: (chatSettled.reason as Error).message || 'Could not reach AI provider.' }, 502);
+      }
+      replyObj = chatSettled.value;
+    }
+
+    if (imageGenNotice && !replyObj.needsApiKey) {
+      replyObj = {
+        ...replyObj,
+        reply: `> **Image generation note:** ${imageGenNotice}\n\n${replyObj.reply}`,
+      };
     }
 
     // If no live AI key is connected yet, still confirm saved memory warmly!
@@ -1333,11 +1629,32 @@ export function createVantaApp(
       };
     }
 
+    // Merge real grounded web sources (Gemini Search grounding + Wikipedia) and real Wikimedia photos
+    const mergedWebsites: WebSourceItem[] = [];
+    const seenUrls = new Set<string>();
+    for (const s of [...replyObj.sources, ...webLookupResult.sources]) {
+      if (!s.url || seenUrls.has(s.url)) continue;
+      seenUrls.add(s.url);
+      mergedWebsites.push(s);
+      if (mergedWebsites.length >= 6) break;
+    }
+    const mergedQueries = Array.from(new Set([...replyObj.searchQueries, ...webLookupResult.searchQueries])).slice(0, 4);
+    const sourcesPayload =
+      mergedWebsites.length > 0 || webLookupResult.images.length > 0 || mergedQueries.length > 0
+        ? {
+            websites: mergedWebsites,
+            images: webLookupResult.images,
+            searchQueries: mergedQueries,
+          }
+        : null;
+
     const assistantMsgId = uid();
     const assistantTs = nowIso();
     await db.execute(
-      `INSERT INTO chat_messages (id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, created_at)
-       VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO chat_messages (
+         id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms,
+         needs_api_key, sources_json, media_json, created_at
+       ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         assistantMsgId,
         convId,
@@ -1347,6 +1664,8 @@ export function createVantaApp(
         replyObj.model,
         replyObj.latencyMs,
         db.toBool(replyObj.needsApiKey),
+        sourcesPayload ? JSON.stringify(sourcesPayload) : null,
+        generatedMedia.length > 0 ? JSON.stringify(generatedMedia) : null,
         assistantTs,
       ],
     );
@@ -1367,6 +1686,9 @@ export function createVantaApp(
         model: null,
         latencyMs: null,
         needsApiKey: false,
+        attachments: storedAttachments,
+        sources: null,
+        media: [],
         createdAt: userTs,
       },
       assistantMessage: {
@@ -1379,6 +1701,9 @@ export function createVantaApp(
         model: replyObj.model,
         latencyMs: replyObj.latencyMs,
         needsApiKey: replyObj.needsApiKey,
+        attachments: [],
+        sources: sourcesPayload,
+        media: generatedMedia,
         createdAt: assistantTs,
       },
       needsApiKey: replyObj.needsApiKey,

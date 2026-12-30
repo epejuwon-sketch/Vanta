@@ -611,6 +611,14 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_chat_msg_conv ON chat_messages(conversation_id, created_at ASC);
     `,
   },
+  {
+    id: '0008_chat_media_grounding',
+    sql: `
+      ALTER TABLE chat_messages ADD COLUMN attachments_json TEXT;
+      ALTER TABLE chat_messages ADD COLUMN sources_json TEXT;
+      ALTER TABLE chat_messages ADD COLUMN media_json TEXT;
+    `,
+  },
 ];
 
 export const SQLITE_MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

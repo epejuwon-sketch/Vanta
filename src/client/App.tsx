@@ -29,7 +29,12 @@ import { apiRequest } from './lib/api';
 import { VantaOrb } from './components/VantaOrb';
 import { ApiKeyModal, type ProviderKeyMeta } from './components/ApiKeyModal';
 import { MemoryModal, readLocalMemories, writeLocalMemories } from './components/MemoryModal';
-import { ChatPage, type ChatAssistantOption, type ChatMessageItem } from './pages/ChatPage';
+import {
+  ChatPage,
+  type ChatAssistantOption,
+  type ChatAttachmentPayload,
+  type ChatMessageItem,
+} from './pages/ChatPage';
 import { CommandPage } from './pages/CommandPage';
 import { OverviewPage, type OverviewPayload } from './pages/OverviewPage';
 import { AgentsPage } from './pages/AgentsPage';
@@ -287,14 +292,123 @@ export const App: React.FC = () => {
     }
   };
 
-  const sendMessage = async (text: string) => {
+  const sendMessage = async (
+    text: string,
+    options?: { attachments?: ChatAttachmentPayload[]; webSearch?: boolean | 'auto' },
+  ): Promise<{ reply?: string; error?: string }> => {
     setSending(true);
     setChatError(null);
+    const displayText =
+      text.trim() ||
+      (options?.attachments?.length
+        ? `Analyze attached file${options.attachments.length > 1 ? 's' : ''}`
+        : '');
+    const optimisticAttachments = options?.attachments?.map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType,
+      sizeBytes: a.sizeBytes,
+      kind: (a.mimeType.startsWith('image/')
+        ? 'image'
+        : a.mimeType.startsWith('audio/')
+          ? 'audio'
+          : a.mimeType.startsWith('video/')
+            ? 'video'
+            : 'file') as 'image' | 'audio' | 'video' | 'file',
+      previewDataUrl: a.previewDataUrl ?? null,
+    }));
     const optimisticUserMsg: ChatMessageItem = {
       id: `tmp-${Date.now()}`,
       conversationId: activeConvId ?? 'pending',
       role: 'user',
-      content: text,
+      content: displayText,
+      assistantId: activeAssistantId,
+      providerId: null,
+      model: null,
+      latencyMs: null,
+      needsApiKey: false,
+      attachments: optimisticAttachments,
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, optimisticUserMsg]);
+
+    try {
+      let convId = activeConvId;
+      if (!convId) {
+        const created = await apiRequest<{ conversation: ChatConversationSummary }>('/chat/conversations', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: 'New chat',
+            assistantId: activeAssistantId,
+            providerId: selectedProvider,
+            model: selectedModel,
+          }),
+        });
+        convId = created.conversation.id;
+        setActiveConvId(convId);
+        setConversations((prev) => [created.conversation, ...prev]);
+      }
+
+      const res = await apiRequest<{
+        conversationTitle: string;
+        userMessage: ChatMessageItem;
+        assistantMessage: ChatMessageItem;
+        needsApiKey: boolean;
+        savedMemory?: { id: string; title: string; content: string; category: string } | null;
+      }>(`/chat/conversations/${convId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content: displayText,
+          assistantId: activeAssistantId,
+          providerId: selectedProvider ?? undefined,
+          model: selectedModel ?? undefined,
+          attachments: options?.attachments?.map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            sizeBytes: a.sizeBytes,
+            base64Data: a.base64Data,
+          })),
+          webSearch: options?.webSearch ?? 'auto',
+        }),
+      });
+
+      const assistantWithMem: ChatMessageItem = res.savedMemory
+        ? { ...res.assistantMessage, savedMemoryTitle: res.savedMemory.title }
+        : res.assistantMessage;
+
+      setMessages((prev) => [
+        ...prev.filter((m) => m.id !== optimisticUserMsg.id),
+        res.userMessage,
+        assistantWithMem,
+      ]);
+      setConversations((prev) =>
+        prev
+          .map((c) =>
+            c.id === convId ? { ...c, title: res.conversationTitle, updatedAt: new Date().toISOString() } : c,
+          )
+          .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')),
+      );
+      if (res.savedMemory) {
+        void loadChatMeta();
+      }
+      return { reply: res.assistantMessage.content };
+    } catch (err) {
+      const msg = (err as Error).message;
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
+      setChatError(msg);
+      return { error: msg };
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleGenerateImage = async (prompt: string) => {
+    setSending(true);
+    setChatError(null);
+    const optimisticUserMsg: ChatMessageItem = {
+      id: `tmp-img-${Date.now()}`,
+      conversationId: activeConvId ?? 'pending',
+      role: 'user',
+      content: `Generate an image: ${prompt}`,
       assistantId: activeAssistantId,
       providerId: null,
       model: null,
@@ -325,15 +439,9 @@ export const App: React.FC = () => {
         conversationTitle: string;
         userMessage: ChatMessageItem;
         assistantMessage: ChatMessageItem;
-        needsApiKey: boolean;
-      }>(`/chat/conversations/${convId}/messages`, {
+      }>('/chat/media/generate', {
         method: 'POST',
-        body: JSON.stringify({
-          content: text,
-          assistantId: activeAssistantId,
-          providerId: selectedProvider ?? undefined,
-          model: selectedModel ?? undefined,
-        }),
+        body: JSON.stringify({ prompt, conversationId: convId }),
       });
 
       setMessages((prev) => [
@@ -830,6 +938,7 @@ export const App: React.FC = () => {
               memoryCount={memories.length}
               onSelectAssistant={(id) => setActiveAssistantId(id)}
               onSend={sendMessage}
+              onGenerateImage={handleGenerateImage}
               onOpenApiKeyModal={() => setApiKeyModalOpen(true)}
               onOpenMemoryModal={() => setMemoryModalOpen(true)}
               onClearError={() => setChatError(null)}

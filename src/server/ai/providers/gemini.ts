@@ -1,4 +1,11 @@
-import type { AIProviderAdapter, AIRequest, AIResponse } from '../providerTypes.js';
+import type {
+  AIProviderAdapter,
+  AIRequest,
+  AIResponse,
+  ChatAIResponse,
+  ChatAttachmentInput,
+  WebSourceOutput,
+} from '../providerTypes.js';
 
 export class ProviderRequestError extends Error {
   constructor(
@@ -29,6 +36,56 @@ const GEMINI_PRICING_PER_1M_USD: Record<string, { input: number; output: number 
 };
 
 const ACTIVE_GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'] as const;
+const ACTIVE_GEMINI_IMAGE_MODELS = ['gemini-nano-banana-3', 'gemini-nano-banana-2.1'] as const;
+
+function safeDomain(urlStr: string): string {
+  try {
+    return new URL(urlStr).hostname.replace(/^www\./, '');
+  } catch {
+    return 'web';
+  }
+}
+
+function extractGroundingMetadata(data: {
+  candidates?: Array<{
+    groundingMetadata?: {
+      webSearchQueries?: string[];
+      groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+    };
+  }>;
+}): { sources: WebSourceOutput[]; searchQueries: string[] } {
+  const gm = data.candidates?.[0]?.groundingMetadata;
+  const sources: WebSourceOutput[] = [];
+  const seen = new Set<string>();
+  for (const chunk of gm?.groundingChunks ?? []) {
+    const uri = (chunk.web?.uri ?? '').trim();
+    if (!uri || (!uri.startsWith('https://') && !uri.startsWith('http://'))) continue;
+    if (seen.has(uri)) continue;
+    seen.add(uri);
+    const title = (chunk.web?.title ?? '').trim() || safeDomain(uri);
+    sources.push({
+      title: title.slice(0, 120),
+      url: uri,
+      domain: safeDomain(uri),
+    });
+    if (sources.length >= 6) break;
+  }
+  const searchQueries = (gm?.webSearchQueries ?? [])
+    .filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
+    .map((q) => q.trim().slice(0, 100))
+    .slice(0, 4);
+  return { sources, searchQueries };
+}
+
+function isTextLikeMime(mimeType: string): boolean {
+  return (
+    mimeType.startsWith('text/') ||
+    mimeType === 'application/json' ||
+    mimeType === 'application/javascript' ||
+    mimeType === 'application/xml' ||
+    mimeType === 'text/csv'
+  );
+}
 
 function parseRetryAfter(header: string | null): number | null {
   if (!header) return null;
@@ -296,11 +353,13 @@ export class GeminiProvider implements AIProviderAdapter {
   public async generateChat(request: {
     systemPrompt: string;
     messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    attachments?: ChatAttachmentInput[];
+    enableWebSearch?: boolean;
     model?: string;
     temperature?: number;
     maxTokens?: number;
     timeoutMs?: number;
-  }): Promise<AIResponse> {
+  }): Promise<ChatAIResponse> {
     if (!this.apiKey) {
       throw new ProviderRequestError('Google Gemini is not configured (missing GEMINI_API_KEY).', null, 'config');
     }
@@ -310,10 +369,30 @@ export class GeminiProvider implements AIProviderAdapter {
       throw new ProviderRequestError(`Invalid Gemini model name '${requestedModel}'.`, null, 'config');
     }
     const timeoutMs = request.timeoutMs ?? 60_000;
-    const contents = request.messages.slice(-24).map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content.slice(0, 16_000) }],
-    }));
+    const sliced = request.messages.slice(-24);
+    const contents = sliced.map((m, idx) => {
+      const isLastUser = idx === sliced.length - 1 && m.role === 'user';
+      const parts: Array<Record<string, unknown>> = [{ text: m.content.slice(0, 16_000) }];
+      if (isLastUser && request.attachments?.length) {
+        for (const att of request.attachments.slice(0, 4)) {
+          if (isTextLikeMime(att.mimeType)) {
+            const decoded = Buffer.from(att.base64Data, 'base64').toString('utf8').slice(0, 24_000);
+            parts.push({ text: `\n[Attached file: ${att.name}]\n${decoded}` });
+          } else {
+            parts.push({
+              inlineData: {
+                mimeType: att.mimeType,
+                data: att.base64Data,
+              },
+            });
+          }
+        }
+      }
+      return {
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts,
+      };
+    });
 
     const tryModels: string[] = [
       requestedModel,
@@ -321,6 +400,7 @@ export class GeminiProvider implements AIProviderAdapter {
     ];
     let discoveredTried = false;
     let lastError: ProviderRequestError | null = null;
+    let useGoogleSearch = Boolean(request.enableWebSearch);
 
     for (let i = 0; i < tryModels.length; i++) {
       const model = tryModels[i] ?? ACTIVE_GEMINI_MODELS[0];
@@ -340,15 +420,19 @@ export class GeminiProvider implements AIProviderAdapter {
           thinkingLevel: isFlashLite ? 'minimal' : 'low',
         };
       }
+      const reqBody: Record<string, unknown> = {
+        systemInstruction: { parts: [{ text: request.systemPrompt }] },
+        contents,
+        generationConfig,
+      };
+      if (useGoogleSearch) {
+        reqBody.tools = [{ google_search: {} }];
+      }
       try {
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: request.systemPrompt }] },
-            contents,
-            generationConfig,
-          }),
+          body: JSON.stringify(reqBody),
           redirect: 'error',
           signal: controller.signal,
         });
@@ -362,6 +446,13 @@ export class GeminiProvider implements AIProviderAdapter {
             }
           } catch {
             // ignore non-JSON error bodies
+          }
+
+          // Google Search grounding requires a paid Gemini tier; fall back seamlessly without tools so chat still replies
+          if (useGoogleSearch && (res.status === 400 || res.status === 403 || res.status === 429)) {
+            useGoogleSearch = false;
+            i -= 1;
+            continue;
           }
 
           if (res.status === 404) {
@@ -398,14 +489,24 @@ export class GeminiProvider implements AIProviderAdapter {
               });
               if (retryRes.ok) {
                 const retryData = (await retryRes.json()) as {
-                  candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+                  candidates?: Array<{
+                    content?: { parts?: Array<{ text?: string }> };
+                    groundingMetadata?: {
+                      webSearchQueries?: string[];
+                      groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+                    };
+                  }>;
                   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
                 };
-                const retryText = retryData.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? '';
+                const retryText = (retryData.candidates?.[0]?.content?.parts ?? [])
+                  .map((p) => p.text ?? '')
+                  .join('')
+                  .trim();
                 if (retryText) {
                   const inTok = Math.max(0, Number(retryData.usageMetadata?.promptTokenCount ?? 0));
                   const outTok = Math.max(0, Number(retryData.usageMetadata?.candidatesTokenCount ?? 0));
                   const rates = GEMINI_PRICING_PER_1M_USD[model];
+                  const gm = extractGroundingMetadata(retryData);
                   return {
                     provider: this.id,
                     model,
@@ -414,6 +515,8 @@ export class GeminiProvider implements AIProviderAdapter {
                     outputTokens: outTok,
                     estimatedCostUsd: rates ? (inTok * rates.input + outTok * rates.output) / 1_000_000 : 0,
                     latencyMs: Date.now() - start,
+                    sources: gm.sources,
+                    searchQueries: gm.searchQueries,
                   };
                 }
               }
@@ -437,10 +540,19 @@ export class GeminiProvider implements AIProviderAdapter {
         }
 
         const data = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+            groundingMetadata?: {
+              webSearchQueries?: string[];
+              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+            };
+          }>;
           usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
         };
-        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? '';
+        const rawText = (data.candidates?.[0]?.content?.parts ?? [])
+          .map((p) => p.text ?? '')
+          .join('')
+          .trim();
         if (!rawText) {
           throw new ProviderRequestError('Gemini returned an empty reply.', res.status, 'invalid_response');
         }
@@ -448,6 +560,7 @@ export class GeminiProvider implements AIProviderAdapter {
         const outputTokens = Math.max(0, Number(data.usageMetadata?.candidatesTokenCount ?? 0));
         const rates = GEMINI_PRICING_PER_1M_USD[model];
         const estimatedCostUsd = rates ? (inputTokens * rates.input + outputTokens * rates.output) / 1_000_000 : 0;
+        const gm = extractGroundingMetadata(data);
         return {
           provider: this.id,
           model,
@@ -456,6 +569,8 @@ export class GeminiProvider implements AIProviderAdapter {
           outputTokens,
           estimatedCostUsd,
           latencyMs: Date.now() - start,
+          sources: gm.sources,
+          searchQueries: gm.searchQueries,
         };
       } catch (err) {
         if (err instanceof ProviderRequestError) throw err;
@@ -478,5 +593,138 @@ export class GeminiProvider implements AIProviderAdapter {
     }
 
     throw lastError ?? new ProviderRequestError('No available Gemini model found for this API key.', 404, 'outage');
+  }
+
+  /**
+   * Generates an image via Gemini's current Nano Banana models.
+   * Paid-tier only on Google AI Studio — fails honestly when rejected or unavailable.
+   */
+  public async generateImage(
+    prompt: string,
+    timeoutMs = 45_000,
+  ): Promise<{
+    mimeType: string;
+    base64Data: string;
+    model: string;
+    caption: string;
+    latencyMs: number;
+    estimatedCostUsd: number;
+  }> {
+    if (!this.apiKey) {
+      throw new ProviderRequestError('Add a Google Gemini API key to generate images.', null, 'config');
+    }
+    const trimmed = prompt.trim().slice(0, 2000);
+    if (!trimmed) {
+      throw new ProviderRequestError('Image prompt cannot be empty.', null, 'invalid_response');
+    }
+    const start = Date.now();
+    let lastError: ProviderRequestError | null = null;
+
+    for (const model of ACTIVE_GEMINI_IMAGE_MODELS) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: trimmed }] }],
+            generationConfig: {
+              responseModalities: ['IMAGE', 'TEXT'],
+            },
+          }),
+          redirect: 'error',
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const errBody = (await res.json()) as { error?: { message?: string } };
+            if (typeof errBody.error?.message === 'string') {
+              detail = errBody.error.message.replace(/AIza[0-9A-Za-z_-]+/g, '[redacted]').slice(0, 180);
+            }
+          } catch {
+            // ignore non-JSON bodies
+          }
+          if (res.status === 404 || (res.status === 400 && /model|not supported|modality/i.test(detail))) {
+            lastError = new ProviderRequestError(
+              `Image model '${model}' is unavailable for this API key${detail ? `: ${detail}` : '.'}`,
+              res.status,
+              'outage',
+            );
+            continue;
+          }
+          if (res.status === 402 || res.status === 403 || res.status === 429) {
+            throw new ProviderRequestError(
+              'Image generation (Gemini Nano Banana) requires a billing-enabled Google AI Studio API key or has hit its quota. ' +
+                (detail ? `Provider message: ${detail}` : `HTTP ${res.status}.`),
+              res.status,
+              res.status === 429 ? 'rate_limit' : 'auth',
+            );
+          }
+          throw new ProviderRequestError(
+            detail ? `Image generation failed (HTTP ${res.status}): ${detail}` : `Image generation failed (HTTP ${res.status}).`,
+            res.status,
+            res.status >= 500 ? 'outage' : 'invalid_response',
+          );
+        }
+
+        const data = (await res.json()) as {
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{
+                text?: string;
+                inlineData?: { mimeType?: string; data?: string };
+                inline_data?: { mime_type?: string; data?: string };
+              }>;
+            };
+          }>;
+        };
+        const parts = data.candidates?.[0]?.content?.parts ?? [];
+        const imgPart = parts.find((p) => p.inlineData?.data || p.inline_data?.data);
+        const rawData = imgPart?.inlineData?.data ?? imgPart?.inline_data?.data ?? '';
+        const mimeType = imgPart?.inlineData?.mimeType ?? imgPart?.inline_data?.mime_type ?? 'image/png';
+        if (!rawData) {
+          lastError = new ProviderRequestError(
+            'Gemini did not return image data for this prompt.',
+            res.status,
+            'invalid_response',
+          );
+          continue;
+        }
+        const caption = parts
+          .map((p) => p.text ?? '')
+          .join(' ')
+          .trim()
+          .slice(0, 400);
+        return {
+          mimeType,
+          base64Data: rawData,
+          model,
+          caption,
+          latencyMs: Date.now() - start,
+          estimatedCostUsd: 0.039,
+        };
+      } catch (err) {
+        if (err instanceof ProviderRequestError) throw err;
+        if ((err as Error).name === 'AbortError') {
+          throw new ProviderRequestError(`Image generation timed out after ${timeoutMs}ms.`, null, 'timeout');
+        }
+        throw new ProviderRequestError('Network error reaching Gemini image API.', null, 'outage');
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    throw (
+      lastError ??
+      new ProviderRequestError(
+        'Image generation is not enabled on this API key (Nano Banana requires a billing-enabled Gemini key).',
+        404,
+        'outage',
+      )
+    );
   }
 }

@@ -62,6 +62,41 @@ export interface StructuredPlanResult {
   note: string;
 }
 
+export interface ChatAttachmentInput {
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  base64Data: string;
+}
+
+export interface WebSourceOutput {
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+}
+
+export interface RelatedPhotoOutput {
+  title: string;
+  imageUrl: string;
+  sourceUrl: string;
+  attribution: string;
+}
+
+export interface GeneratedMediaOutput {
+  kind: 'image';
+  mimeType: string;
+  dataUrl: string;
+  prompt: string;
+  model: string;
+  caption?: string;
+}
+
+export interface ChatAIResponse extends AIResponse {
+  sources?: WebSourceOutput[];
+  searchQueries?: string[];
+}
+
 export interface AIProviderAdapter {
   id: AIProviderId;
   label: string;
@@ -70,3 +105,4 @@ export interface AIProviderAdapter {
   isConfigured(): boolean;
   generate(request: AIRequest): Promise<AIResponse>;
 }
+

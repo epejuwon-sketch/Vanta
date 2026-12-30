@@ -83,6 +83,7 @@ export class AnthropicProvider implements AIProviderAdapter {
   public async generateChat(request: {
     systemPrompt: string;
     messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    attachments?: Array<{ name: string; mimeType: string; sizeBytes: number; base64Data: string }>;
     model?: string;
     temperature?: number;
     maxTokens?: number;
@@ -96,6 +97,28 @@ export class AnthropicProvider implements AIProviderAdapter {
     const timeoutMs = request.timeoutMs ?? 25_000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const sliced = request.messages.slice(-24);
+    const formattedMessages = sliced.map((m, idx) => {
+      const isLastUser = idx === sliced.length - 1 && m.role === 'user';
+      if (!isLastUser || !request.attachments?.length) {
+        return { role: m.role, content: m.content.slice(0, 16_000) };
+      }
+      const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: m.content.slice(0, 16_000) }];
+      for (const att of request.attachments.slice(0, 4)) {
+        if (['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(att.mimeType)) {
+          blocks.push({
+            type: 'image',
+            source: { type: 'base64', media_type: att.mimeType, data: att.base64Data },
+          });
+        } else if (att.mimeType.startsWith('text/') || att.mimeType === 'application/json') {
+          const decoded = Buffer.from(att.base64Data, 'base64').toString('utf8').slice(0, 20_000);
+          blocks.push({ type: 'text', text: `\n[Attached file: ${att.name}]\n${decoded}` });
+        } else {
+          blocks.push({ type: 'text', text: `\n[Attached file: ${att.name} (${att.mimeType})]` });
+        }
+      }
+      return { role: m.role, content: blocks };
+    });
     try {
       const res = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
@@ -109,10 +132,7 @@ export class AnthropicProvider implements AIProviderAdapter {
           max_tokens: Math.min(4096, request.maxTokens ?? 2048),
           temperature: request.temperature ?? 0.5,
           system: request.systemPrompt,
-          messages: request.messages.slice(-24).map((m) => ({
-            role: m.role,
-            content: m.content.slice(0, 16_000),
-          })),
+          messages: formattedMessages,
         }),
         redirect: 'error',
         signal: controller.signal,

@@ -684,6 +684,8 @@ export class AIRouter {
   public async chat(params: {
     systemPrompt: string;
     messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    attachments?: Array<{ name: string; mimeType: string; sizeBytes: number; base64Data: string }>;
+    enableWebSearch?: boolean;
     preferredProvider?: AIProviderId;
     preferredModel?: string;
     temperature?: number;
@@ -694,6 +696,8 @@ export class AIRouter {
     model: string;
     latencyMs: number;
     needsApiKey: boolean;
+    sources: Array<{ title: string; url: string; domain: string; snippet?: string }>;
+    searchQueries: string[];
   }> {
     const order: Array<'gemini' | 'openai' | 'anthropic'> = ['gemini', 'openai', 'anthropic'];
     const preferred =
@@ -714,6 +718,8 @@ export class AIRouter {
         model: 'setup-ready',
         latencyMs: 0,
         needsApiKey: true,
+        sources: [],
+        searchQueries: [],
       };
     }
 
@@ -727,11 +733,23 @@ export class AIRouter {
           : adapter.defaultModel;
 
       try {
-        let res: { rawText: string; provider: AIProviderId; model: string; inputTokens: number; outputTokens: number; estimatedCostUsd: number; latencyMs: number };
+        let res: {
+          rawText: string;
+          provider: AIProviderId;
+          model: string;
+          inputTokens: number;
+          outputTokens: number;
+          estimatedCostUsd: number;
+          latencyMs: number;
+          sources?: Array<{ title: string; url: string; domain: string; snippet?: string }>;
+          searchQueries?: string[];
+        };
         if (adapter instanceof GeminiProvider) {
           res = await adapter.generateChat({
             systemPrompt: params.systemPrompt,
             messages: params.messages,
+            attachments: params.attachments,
+            enableWebSearch: params.enableWebSearch,
             model,
             temperature: params.temperature,
             maxTokens: params.maxTokens,
@@ -740,6 +758,7 @@ export class AIRouter {
           res = await adapter.generateChat({
             systemPrompt: params.systemPrompt,
             messages: params.messages,
+            attachments: params.attachments,
             model,
             temperature: params.temperature,
             maxTokens: params.maxTokens,
@@ -748,6 +767,7 @@ export class AIRouter {
           res = await adapter.generateChat({
             systemPrompt: params.systemPrompt,
             messages: params.messages,
+            attachments: params.attachments,
             model,
             temperature: params.temperature,
             maxTokens: params.maxTokens,
@@ -782,6 +802,8 @@ export class AIRouter {
           model: res.model,
           latencyMs: res.latencyMs,
           needsApiKey: false,
+          sources: res.sources ?? [],
+          searchQueries: res.searchQueries ?? [],
         };
       } catch (err) {
         const message = redactSecrets((err as Error).message || 'AI provider error');
@@ -809,6 +831,37 @@ export class AIRouter {
     }
 
     throw new Error(errors.join(' | ') || 'All configured AI providers failed.');
+  }
+
+  public async generateImage(prompt: string): Promise<{
+    mimeType: string;
+    dataUrl: string;
+    model: string;
+    caption: string;
+    latencyMs: number;
+  }> {
+    const gemini = this.providers.get('gemini');
+    if (!(gemini instanceof GeminiProvider) || !gemini.isConfigured()) {
+      throw new Error('Add a Google Gemini API key (via Add AI Key) to generate images.');
+    }
+    const res = await gemini.generateImage(prompt);
+    await this.recordUsage({
+      provider: 'gemini',
+      model: res.model,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: res.estimatedCostUsd,
+      latencyMs: res.latencyMs,
+      success: true,
+      errorMessage: null,
+    });
+    return {
+      mimeType: res.mimeType,
+      dataUrl: `data:${res.mimeType};base64,${res.base64Data}`,
+      model: res.model,
+      caption: res.caption,
+      latencyMs: res.latencyMs,
+    };
   }
 
   private async recordUsage(entry: {
