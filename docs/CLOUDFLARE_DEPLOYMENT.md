@@ -20,8 +20,18 @@ In **Workers & Pages -> your Worker -> Settings -> Build**:
 - **Root directory:** `/` (repo root)
 - **Worker name:** Ensure `"name"` in `wrangler.jsonc` matches your Worker's exact name in the Cloudflare dashboard.
 
+## Fixing `405 Method Not Allowed` on `/api/v1/*`
+
+Static assets cannot accept `POST` requests. [`src/worker.ts`](../src/worker.ts) intercepts `/api` and `/api/*` via `run_worker_first`:
+
+1. Deploy the VANTA Node.js backend (`src/server/index.ts`) to a Node.js host (Cloud Run, Render, Railway, Fly.io, or a VPS) with HTTPS and persistent PostgreSQL (`DATABASE_URL`).
+2. In **Cloudflare Worker -> Settings -> Variables & Secrets**, add:
+   - `BACKEND_ORIGIN` = `https://<your-backend-host>` (origin only, no trailing path).
+3. On the Node.js backend, set `VANTA_ALLOWED_ORIGINS` to your Cloudflare Worker URL (`https://<worker>.<subdomain>.workers.dev`) and `VANTA_COOKIE_SECURE=true`.
+4. Until `BACKEND_ORIGIN` is configured, `/api/*` returns a clear JSON `503` (`BACKEND_ORIGIN_NOT_CONFIGURED`) instead of `405`.
+
 ## Important Security & Environment Notes
 
-- **Repository visibility:** `github.com/epejuwon-sketch/Vanta` is currently **PUBLIC**. Never commit secrets, `.env`, or real credentials.
+- **Repository visibility:** `github.com/epejuwon-sketch/Vanta` is currently **PUBLIC**. Never commit secrets, passwords, `.env`, or real credentials.
 - Push local `main` to `origin/main` only when you are ready to trigger Cloudflare Workers Builds and GitHub Actions CI.
-- Once the Node.js backend is hosted separately, configure API proxying/routing (and matching `VANTA_ALLOWED_ORIGINS` + `VANTA_COOKIE_SECURE=true`) so `/api/v1/*` reaches the backend over HTTPS.
+- Always create the initial owner account through the live `/auth/setup` form (or `VANTA_BOOTSTRAP_*` server environment variables) — never hardcode credentials in source code.

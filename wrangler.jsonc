@@ -1,6 +1,9 @@
 {
   "name": "vanta",
   "compatibility_date": "2026-12-30",
+  // Handles /api and /api/* before static assets (prevents 405 on POST auth/API routes)
+  // and proxies them to the deployed Node.js backend defined by BACKEND_ORIGIN.
+  "main": "./src/worker.ts",
   // Ensures `npx wrangler deploy` builds ./dist/client even when Cloudflare's Build command is blank.
   "build": {
     "command": "if [ ! -d node_modules ]; then npm ci --ignore-scripts; fi && npm run build:client"
@@ -10,7 +13,9 @@
   // node:fs migrations, and setInterval workers, so it must run on a Node.js host.
   "assets": {
     "directory": "./dist/client",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api", "/api/*"]
   },
   "observability": {
     "enabled": true,
