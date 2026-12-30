@@ -47,7 +47,7 @@ async function main() {
     logEvent('warn', 'vanta.startup_readiness_failed', { error: (err as Error).message });
   }
 
-  ctx.engine.startWorker(2500);
+  await ctx.workerRuntime.start();
 
   if (
     (await ctx.auth.userCount()) === 0 &&
@@ -79,12 +79,15 @@ async function main() {
       dbDialect: db.dialect,
       dbPath: db.dialect === 'sqlite' ? config.dbPath : '[postgresql]',
       workerId: ctx.engine.workerId,
+      schedulerEnabled: ctx.schedulerConfig.schedulerEnabled,
+      workerEnabled: ctx.schedulerConfig.workerEnabled,
+      maxConcurrency: ctx.schedulerConfig.maxConcurrency,
     });
   });
 
   const shutdown = async () => {
     logEvent('info', 'vanta.shutdown_initiated');
-    ctx.engine.stopWorker();
+    await ctx.workerRuntime.shutdown();
     server.close(async () => {
       try {
         await db.close();

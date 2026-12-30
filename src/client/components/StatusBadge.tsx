@@ -37,6 +37,14 @@ const STYLE_MAP: Record<string, string> = {
   high: 'bg-amber-50/90 text-amber-800 border-amber-200/80',
   medium: 'bg-sky-50/90 text-sky-700 border-sky-200/80',
   low: 'bg-emerald-50/90 text-emerald-700 border-emerald-200/80',
+  online: 'bg-emerald-50/90 text-emerald-700 border-emerald-200/80',
+  draining: 'bg-amber-50/90 text-amber-800 border-amber-200/80',
+  offline: 'bg-slate-100/90 text-slate-600 border-slate-300/70',
+  claimed: 'bg-sky-50/90 text-sky-700 border-sky-200/80',
+  skipped_misfire: 'bg-amber-50/90 text-amber-800 border-amber-200/80',
+  blocked_policy: 'bg-rose-50/90 text-rose-700 border-rose-200/80',
+  blocked_kill_switch: 'bg-rose-50/90 text-rose-700 border-rose-200/80',
+  dead_letter: 'bg-rose-50/90 text-rose-700 border-rose-200/80',
 };
 
 const LABEL_OVERRIDE: Record<string, string> = {
@@ -46,6 +54,10 @@ const LABEL_OVERRIDE: Record<string, string> = {
   not_configured: 'Not configured',
   pre_launch: 'Pre-launch',
   opted_out: 'Opted out',
+  dead_letter: 'Dead letter',
+  skipped_misfire: 'Skipped misfire',
+  blocked_policy: 'Blocked by policy',
+  blocked_kill_switch: 'Blocked (kill switch)',
 };
 
 export const StatusBadge: React.FC<{ status: string; label?: string; className?: string }> = ({

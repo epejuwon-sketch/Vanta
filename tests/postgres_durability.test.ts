@@ -107,14 +107,14 @@ describe('REAL PostgreSQL Integration & Multi-Instance Durability Suite', { skip
       runPostgresMigrations(db1.pool),
       runPostgresMigrations(db2.pool),
     ]);
-    assert.equal(r1.applied.length + r2.applied.length, 4);
+    assert.equal(r1.applied.length + r2.applied.length, 5);
 
     // Verify RLS enabled on ALL public tables
     const rlsCheck = await db1.query<{ tablename: string; rowsecurity: boolean }>(
       `SELECT tablename, rowsecurity FROM pg_tables
        WHERE schemaname = 'public' AND tablename <> 'schema_migrations'`,
     );
-    assert.ok(rlsCheck.length >= 27);
+    assert.ok(rlsCheck.length >= 30);
     for (const row of rlsCheck) {
       assert.equal(row.rowsecurity, true, `Expected RLS enabled on table '${row.tablename}'`);
     }
@@ -494,7 +494,7 @@ describe('REAL PostgreSQL Integration & Multi-Instance Durability Suite', { skip
     assert.equal(diag.healthy, true);
     assert.equal(diag.dialect, 'postgres');
     assert.equal(diag.migrations.schemaCompatible, true);
-    assert.equal(diag.migrations.applied.length, 4);
+    assert.equal(diag.migrations.applied.length, 5);
     assert.equal(diag.migrations.pending.length, 0);
     assert.equal(diag.migrations.checksumDrifts.length, 0);
     assert.equal(diag.backup.configured, false);
@@ -513,5 +513,77 @@ describe('REAL PostgreSQL Integration & Multi-Instance Durability Suite', { skip
     assert.ok(driftDiag.migrations.checksumDrifts.includes('0004_v04_readiness_observability'));
 
     await db.close();
+  });
+
+  it('v0.7 PG scheduler: enforces single dispatch across two concurrent instances, unique run slots, and heartbeat upserts', async () => {
+    const db1 = new PostgresAdapter({ connectionString: PG_TEST_URL!, maxPoolSize: 6 });
+    const db2 = new PostgresAdapter({ connectionString: PG_TEST_URL!, maxPoolSize: 6 });
+    await resetSchema(db1);
+    await runPostgresMigrations(db1.pool);
+    await seedDatabase(db1);
+
+    const cfg1 = makePgConfig(PG_TEST_URL!, 'pg-sched-w1', 6);
+    const cfg2 = makePgConfig(PG_TEST_URL!, 'pg-sched-w2', 6);
+    const schedCfg = {
+      schedulerEnabled: true,
+      workerEnabled: true,
+      maxConcurrency: 2,
+      pollIntervalMs: 60_000,
+      heartbeatIntervalMs: 500,
+      leaseDurationMs: 2_000,
+      shutdownTimeoutMs: 2_000,
+      maxExecutionMs: 5_000,
+      defaultMaxRetries: 1,
+      defaultMisfirePolicy: 'skip_to_next' as const,
+      misfireGraceMs: 5_000,
+    };
+
+    const app1 = createVantaApp(cfg1, db1, { startWorker: false, schedulerConfig: schedCfg });
+    const app2 = createVantaApp(cfg2, db2, { startWorker: false, schedulerConfig: schedCfg });
+    const { user } = await app1.ctx.auth.registerInitialOwner({
+      email: 'sched-owner@vanta.local',
+      password: 'StrongPassword!123',
+      displayName: 'Scheduler Owner',
+      isAdultAuthorizer: true,
+    });
+
+    const { job } = await app1.ctx.scheduler.createJob({
+      name: 'PG Concurrent Brief',
+      command: 'Prepare CARAVAN operational brief',
+      mode: 'plan',
+      scheduleType: 'once',
+      runAt: new Date(Date.now() - 1000).toISOString(),
+      createdBy: user.id,
+    });
+
+    const [d1, d2] = await Promise.all([
+      app1.ctx.scheduler.dispatchDueJobs('pg-sched-w1', 5),
+      app2.ctx.scheduler.dispatchDueJobs('pg-sched-w2', 5),
+    ]);
+    assert.equal(d1.dispatched + d2.dispatched, 1, 'Exactly one instance must dispatch the due slot');
+
+    const runs = await app1.ctx.scheduler.listRuns(job.id);
+    assert.equal(runs.length, 1);
+
+    // Direct duplicate slot insert must fail due to UNIQUE(job_id, scheduled_for)
+    await assert.rejects(() =>
+      db1.execute(
+        `INSERT INTO scheduled_job_runs (id, job_id, correlation_id, worker_id, scheduled_for, status, attempt, created_at)
+         VALUES ('dup-run-id', ?, 'dup-corr', 'pg-sched-w2', ?, 'claimed', 1, now())`,
+        [job.id, runs[0]!.scheduledFor],
+      ),
+    );
+
+    // Worker heartbeats upsert cleanly across PostgreSQL instances
+    await app1.ctx.workerRuntime.start();
+    await app2.ctx.workerRuntime.start();
+    const hbs = await app1.ctx.workerRuntime.listWorkerHeartbeats();
+    assert.ok(hbs.some((h) => h.workerId === 'pg-sched-w1'));
+    assert.ok(hbs.some((h) => h.workerId === 'pg-sched-w2'));
+
+    await app1.ctx.workerRuntime.shutdown();
+    await app2.ctx.workerRuntime.shutdown();
+    await db1.close();
+    await db2.close();
   });
 });

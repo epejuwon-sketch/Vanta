@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   Bot,
   Activity,
+  CalendarClock,
   Briefcase,
   Database,
   Plug,
@@ -19,6 +20,7 @@ import { CommandPage } from './pages/CommandPage';
 import { OverviewPage, type OverviewPayload } from './pages/OverviewPage';
 import { AgentsPage } from './pages/AgentsPage';
 import { ActivityPage } from './pages/ActivityPage';
+import { SchedulerPage } from './pages/SchedulerPage';
 import { CaravanPage } from './pages/CaravanPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
@@ -26,13 +28,24 @@ import { ControlPage } from './pages/ControlPage';
 import { SettingsPage } from './pages/SettingsPage';
 import type { PublicUser, TaskRecord } from '../shared/types';
 
-type PageId = 'command' | 'overview' | 'agents' | 'activity' | 'caravan' | 'memory' | 'integrations' | 'control' | 'settings';
+type PageId =
+  | 'command'
+  | 'overview'
+  | 'agents'
+  | 'activity'
+  | 'scheduler'
+  | 'caravan'
+  | 'memory'
+  | 'integrations'
+  | 'control'
+  | 'settings';
 
 const NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'command', label: 'Command', icon: Sparkles },
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'agents', label: 'Agents', icon: Bot },
   { id: 'activity', label: 'Activity', icon: Activity },
+  { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
   { id: 'caravan', label: 'CARAVAN', icon: Briefcase },
   { id: 'memory', label: 'Memory', icon: Database },
   { id: 'integrations', label: 'Integrations', icon: Plug },
@@ -333,6 +346,7 @@ export const App: React.FC = () => {
           {page === 'overview' && <OverviewPage data={overview} onNavigate={(p) => setPage(p as PageId)} />}
           {page === 'agents' && <AgentsPage />}
           {page === 'activity' && <ActivityPage tasks={tasks} />}
+          {page === 'scheduler' && <SchedulerPage canManage={canManage} />}
           {page === 'caravan' && <CaravanPage />}
           {page === 'memory' && <MemoryPage canDelete={canManage} />}
           {page === 'integrations' && <IntegrationsPage canManage={canManage} />}

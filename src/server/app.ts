@@ -28,9 +28,14 @@ import { CaravanIntelligenceService, type CaravanIntelCategory } from './integra
 import { collectDatabaseDiagnostics } from './db/diagnostics.js';
 import { AgentRunner } from './agents/runner.js';
 import { AutonomyEngine, KillSwitchError, PolicyBlockError } from './engine/autonomyEngine.js';
+import { loadSchedulerConfig, type SchedulerRuntimeConfig } from './engine/schedulerConfig.js';
+import { RuntimeMetrics } from './engine/metrics.js';
+import { DurableScheduler } from './engine/scheduler.js';
+import { WorkerRuntime } from './engine/workerRuntime.js';
 import { MemoryService } from './memory/memoryService.js';
 import { FinanceService } from './finance/financeService.js';
 import { recordAuditEvent } from './audit.js';
+import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
   CommandInputSchema,
@@ -51,6 +56,24 @@ import {
 } from '../shared/schemas.js';
 import type { AgentSummary, AIProviderId } from '../shared/types.js';
 
+const CreateScheduledJobSchema = z.object({
+  workspaceId: z.string().min(1).max(64).optional(),
+  name: z.string().min(2).max(140),
+  command: z.string().min(3).max(2000),
+  mode: z.enum(['observe', 'plan', 'execute', 'optimise', 'escalate']).default('plan'),
+  priority: z.enum(['low', 'medium', 'high', 'critical']).default('medium'),
+  scheduleType: z.enum(['once', 'interval', 'recurring']),
+  runAt: z.string().optional().nullable(),
+  intervalSeconds: z.number().int().min(10).max(604_800).optional().nullable(),
+  cronExpr: z.string().min(5).max(80).optional().nullable(),
+  timezone: z.string().min(1).max(64).default('UTC'),
+  misfirePolicy: z.enum(['skip_to_next', 'run_once_latest', 'pause_and_alert']).optional(),
+  maxRuns: z.number().int().min(1).max(10_000).optional().nullable(),
+  maxRetries: z.number().int().min(0).max(10).optional(),
+  retryBackoffSeconds: z.number().int().min(5).max(3600).optional(),
+  idempotencyKey: z.string().min(3).max(200).optional(),
+});
+
 export interface VantaContext {
   config: AppConfig;
   db: DatabaseAdapter;
@@ -64,6 +87,10 @@ export interface VantaContext {
   caravanIntelligence: CaravanIntelligenceService;
   agentRunner: AgentRunner;
   engine: AutonomyEngine;
+  schedulerConfig: SchedulerRuntimeConfig;
+  metrics: RuntimeMetrics;
+  scheduler: DurableScheduler;
+  workerRuntime: WorkerRuntime;
   memory: MemoryService;
   finance: FinanceService;
 }
@@ -71,7 +98,11 @@ export interface VantaContext {
 export function createVantaApp(
   config: AppConfig,
   db: DatabaseAdapter,
-  options?: { customProviders?: AIProviderAdapter[]; startWorker?: boolean },
+  options?: {
+    customProviders?: AIProviderAdapter[];
+    startWorker?: boolean;
+    schedulerConfig?: SchedulerRuntimeConfig;
+  },
 ): { app: Hono<AppEnv>; ctx: VantaContext } {
   const auth = new AuthService(db, config.sessionTtlHours);
   const policy = new PolicyEngine(db);
@@ -103,16 +134,28 @@ export function createVantaApp(
     caravanOrigin,
   );
   const agentRunner = new AgentRunner(db, vault);
+  const schedulerConfig = options?.schedulerConfig ?? loadSchedulerConfig();
+  const metrics = new RuntimeMetrics();
   const engine = new AutonomyEngine(db, policy, aiRouter, agentRunner, {
     workerId: config.workerId,
-    leaseDurationMs: config.taskLeaseMs,
-    heartbeatIntervalMs: config.taskHeartbeatMs,
+    leaseDurationMs: schedulerConfig.leaseDurationMs,
+    heartbeatIntervalMs: schedulerConfig.heartbeatIntervalMs,
   });
+  const scheduler = new DurableScheduler(db, policy, engine, schedulerConfig, metrics);
+  const workerRuntime = new WorkerRuntime(
+    db,
+    policy,
+    engine,
+    scheduler,
+    schedulerConfig,
+    metrics,
+    config.workerId,
+  );
   const memory = new MemoryService(db);
   const finance = new FinanceService(db, policy);
 
   if (options?.startWorker !== false) {
-    engine.startWorker(2500);
+    void workerRuntime.start();
   }
 
   const ctx: VantaContext = {
@@ -128,6 +171,10 @@ export function createVantaApp(
     caravanIntelligence,
     agentRunner,
     engine,
+    schedulerConfig,
+    metrics,
+    scheduler,
+    workerRuntime,
     memory,
     finance,
   };
@@ -164,7 +211,12 @@ export function createVantaApp(
         },
         autonomyWorker: {
           workerId: engine.workerId,
-          running: engine.isRunning(),
+          running: workerRuntime.isRunning(),
+          draining: workerRuntime.isDraining(),
+          activeJobs: workerRuntime.getActiveJobCount(),
+          maxConcurrency: schedulerConfig.maxConcurrency,
+          workerEnabled: schedulerConfig.workerEnabled,
+          schedulerEnabled: schedulerConfig.schedulerEnabled,
           lastTickAt: engine.lastTickAt,
           leaseDurationMs: engine.leaseDurationMs,
         },
@@ -1020,6 +1072,142 @@ export function createVantaApp(
     } catch (err) {
       return handleApiError(c, err);
     }
+  });
+
+  // v0.7 Persistent scheduler & autonomous worker runtime API
+  api.get('/scheduler/overview', async (c) => {
+    const [jobs, runs, workers, killSwitch, dbOk, taskRows] = await Promise.all([
+      scheduler.listJobs(),
+      scheduler.listRuns(undefined, 50),
+      workerRuntime.listWorkerHeartbeats(),
+      policy.getKillSwitchState(),
+      db.isHealthy(),
+      db.query<{ status: string; cnt: unknown }>('SELECT status, COUNT(*) AS cnt FROM tasks GROUP BY status'),
+    ]);
+    const jobCounts = { active: 0, paused: 0, completed: 0, cancelled: 0, dead_letter: 0 };
+    for (const j of jobs) {
+      jobCounts[j.status] = (jobCounts[j.status] ?? 0) + 1;
+    }
+    const taskCounts = Object.fromEntries(taskRows.map((r) => [r.status, db.toNum(r.cnt)]));
+    return c.json({
+      scheduler: {
+        enabled: schedulerConfig.schedulerEnabled,
+        running: workerRuntime.isRunning(),
+        draining: workerRuntime.isDraining(),
+        pollIntervalMs: schedulerConfig.pollIntervalMs,
+        defaultMisfirePolicy: schedulerConfig.defaultMisfirePolicy,
+        misfireGraceMs: schedulerConfig.misfireGraceMs,
+        defaultMaxRetries: schedulerConfig.defaultMaxRetries,
+        maxExecutionMs: schedulerConfig.maxExecutionMs,
+      },
+      worker: {
+        workerId: workerRuntime.workerId,
+        enabled: schedulerConfig.workerEnabled,
+        running: workerRuntime.isRunning(),
+        draining: workerRuntime.isDraining(),
+        activeJobs: workerRuntime.getActiveJobCount(),
+        maxConcurrency: schedulerConfig.maxConcurrency,
+        leaseDurationMs: schedulerConfig.leaseDurationMs,
+        heartbeatIntervalMs: schedulerConfig.heartbeatIntervalMs,
+        shutdownTimeoutMs: schedulerConfig.shutdownTimeoutMs,
+        lastDbStatus: workerRuntime.getLastDbStatus(),
+      },
+      database: {
+        dialect: db.dialect,
+        healthy: dbOk,
+      },
+      killSwitch,
+      jobCounts,
+      taskCounts,
+      metrics: metrics.snapshot(),
+      workers,
+      jobs,
+      recentRuns: runs,
+      hostedContinuousOperation: false,
+      statusNote: 'Local runtime only — continuous 24/7 execution requires an authorised, deployed, and monitored hosted worker.',
+    });
+  });
+
+  api.get('/scheduler/jobs', async (c) => {
+    return c.json({ jobs: await scheduler.listJobs() });
+  });
+
+  api.post('/scheduler/jobs', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    try {
+      if ((await policy.getKillSwitchState()).active) {
+        return c.json({ error: 'Cannot create scheduled jobs while global emergency kill switch is active.' }, 409);
+      }
+      const body = CreateScheduledJobSchema.parse(await c.req.json());
+      const res = await scheduler.createJob({
+        ...body,
+        createdBy: c.get('user').id,
+      });
+      return c.json(res, res.duplicate ? 200 : 201);
+    } catch (err) {
+      return handleApiError(c, err, 400);
+    }
+  });
+
+  api.post('/scheduler/jobs/:id/pause', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    try {
+      const job = await scheduler.pauseJob(c.req.param('id'), c.get('user').id);
+      return c.json({ job });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  api.post('/scheduler/jobs/:id/resume', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    try {
+      if ((await policy.getKillSwitchState()).active) {
+        return c.json({ error: 'Cannot resume scheduled jobs while global emergency kill switch is active.' }, 409);
+      }
+      const job = await scheduler.resumeJob(c.req.param('id'), c.get('user').id);
+      return c.json({ job });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  api.post('/scheduler/jobs/:id/cancel', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    try {
+      const job = await scheduler.cancelJob(c.req.param('id'), c.get('user').id);
+      return c.json({ job });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  api.post('/scheduler/jobs/:id/requeue', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    try {
+      if ((await policy.getKillSwitchState()).active) {
+        return c.json({ error: 'Cannot requeue dead-letter jobs while global emergency kill switch is active.' }, 409);
+      }
+      const job = await scheduler.requeueDeadLetterJob(c.req.param('id'), c.get('user').id);
+      return c.json({ job });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json(
+        { error: msg },
+        msg.includes('kill switch') ? 409 : msg.includes('not found') ? 404 : 400,
+      );
+    }
+  });
+
+  api.post('/scheduler/tick', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'Scheduler tick blocked while global emergency kill switch is active.' }, 409);
+    }
+    const result = await workerRuntime.tick();
+    return c.json({ result });
+  });
+
+  api.get('/scheduler/runs', async (c) => {
+    const jobId = c.req.query('jobId') || undefined;
+    return c.json({ runs: await scheduler.listRuns(jobId, 100) });
   });
 
   app.route('/api/v1', api);

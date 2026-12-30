@@ -35,6 +35,9 @@ const SQLITE_REQUIRED_TABLES = [
   'health_probe_history',
   'provider_verifications',
   'caravan_intelligence_snapshots',
+  'scheduled_jobs',
+  'scheduled_job_runs',
+  'worker_heartbeats',
 ];
 
 /**

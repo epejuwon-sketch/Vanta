@@ -512,6 +512,75 @@ const MIGRATIONS: Migration[] = [
         ON caravan_intelligence_snapshots(category, fetched_at DESC);
     `,
   },
+  {
+    id: '0006_v07_scheduler_worker',
+    sql: `
+      CREATE TABLE IF NOT EXISTS scheduled_jobs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL DEFAULT 'caravan',
+        name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('observe', 'plan', 'execute', 'optimise', 'escalate')),
+        priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'critical')),
+        schedule_type TEXT NOT NULL CHECK (schedule_type IN ('once', 'interval', 'recurring')),
+        interval_seconds INTEGER,
+        cron_expr TEXT,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        misfire_policy TEXT NOT NULL DEFAULT 'skip_to_next'
+          CHECK (misfire_policy IN ('skip_to_next', 'run_once_latest', 'pause_and_alert')),
+        status TEXT NOT NULL DEFAULT 'active'
+          CHECK (status IN ('active', 'paused', 'completed', 'cancelled', 'dead_letter')),
+        next_run_at TEXT,
+        last_run_at TEXT,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        max_runs INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        max_retries INTEGER NOT NULL DEFAULT 2,
+        retry_backoff_seconds INTEGER NOT NULL DEFAULT 60,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due
+        ON scheduled_jobs (status, next_run_at);
+
+      CREATE TABLE IF NOT EXISTS scheduled_job_runs (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES scheduled_jobs(id) ON DELETE CASCADE,
+        task_id TEXT,
+        correlation_id TEXT NOT NULL,
+        worker_id TEXT,
+        scheduled_for TEXT NOT NULL,
+        status TEXT NOT NULL
+          CHECK (status IN ('claimed', 'running', 'completed', 'failed', 'skipped_misfire', 'blocked_kill_switch', 'blocked_policy', 'dead_letter')),
+        attempt INTEGER NOT NULL DEFAULT 1,
+        duration_ms INTEGER,
+        error_summary TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (job_id, scheduled_for)
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_job_time
+        ON scheduled_job_runs (job_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_status
+        ON scheduled_job_runs (status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS worker_heartbeats (
+        worker_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL CHECK (status IN ('online', 'draining', 'offline', 'paused')),
+        active_jobs INTEGER NOT NULL DEFAULT 0,
+        max_concurrency INTEGER NOT NULL DEFAULT 2,
+        last_heartbeat_at TEXT NOT NULL,
+        last_db_check_at TEXT,
+        last_db_healthy INTEGER NOT NULL DEFAULT 1,
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export const SQLITE_MIGRATION_IDS = MIGRATIONS.map((m) => m.id);
