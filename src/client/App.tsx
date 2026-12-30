@@ -177,11 +177,11 @@ export const App: React.FC = () => {
         }>('/chat/meta'),
         apiRequest<{ conversations: ChatConversationSummary[] }>('/chat/conversations'),
         localBackup.length > 0
-          ? apiRequest<{ memories: MemoryRecord[] }>('/chat/memory/sync', {
+          ? apiRequest<{ memories?: MemoryRecord[]; records?: MemoryRecord[] }>('/chat/memory/sync', {
               method: 'POST',
               body: JSON.stringify({ memories: localBackup }),
             })
-          : apiRequest<{ memories: MemoryRecord[] }>('/memory'),
+          : apiRequest<{ memories?: MemoryRecord[]; records?: MemoryRecord[] }>('/memory'),
       ]);
       setProviders(meta.providers);
       setProviderKeyMeta(meta.providerKeyMeta);
@@ -190,8 +190,13 @@ export const App: React.FC = () => {
       setMasterKeyIsEphemeral(meta.masterKeyIsEphemeral);
       setPostgresConfigured(Boolean(meta.postgresConfigured));
       setConversations(convRes.conversations);
-      setMemories(memRes.memories);
-      if (memRes.memories.length > 0) writeLocalMemories(memRes.memories);
+      const loadedMemories = Array.isArray(memRes.memories)
+        ? memRes.memories
+        : Array.isArray(memRes.records)
+          ? memRes.records
+          : [];
+      setMemories(loadedMemories);
+      if (loadedMemories.length > 0) writeLocalMemories(loadedMemories);
     } catch {
       // Degrade quietly if unavailable
     }

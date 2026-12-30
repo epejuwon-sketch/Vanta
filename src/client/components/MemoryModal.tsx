@@ -105,9 +105,10 @@ export const MemoryModal: React.FC<MemoryModalProps> = ({
           tags: ['chat-memory'],
         }),
       });
-      const res = await apiRequest<{ memories: MemoryRecord[] }>('/memory');
-      writeLocalMemories(res.memories);
-      onChanged(res.memories);
+      const res = await apiRequest<{ memories?: MemoryRecord[]; records?: MemoryRecord[] }>('/memory');
+      const next = Array.isArray(res.memories) ? res.memories : Array.isArray(res.records) ? res.records : [];
+      writeLocalMemories(next);
+      onChanged(next);
       setContent('');
     } catch (err) {
       setError((err as Error).message);
@@ -121,9 +122,10 @@ export const MemoryModal: React.FC<MemoryModalProps> = ({
     setError(null);
     try {
       await apiRequest(`/memory/${id}`, { method: 'DELETE' });
-      const res = await apiRequest<{ memories: MemoryRecord[] }>('/memory');
-      writeLocalMemories(res.memories);
-      onChanged(res.memories);
+      const res = await apiRequest<{ memories?: MemoryRecord[]; records?: MemoryRecord[] }>('/memory');
+      const next = Array.isArray(res.memories) ? res.memories : Array.isArray(res.records) ? res.records : [];
+      writeLocalMemories(next);
+      onChanged(next);
     } catch (err) {
       setError((err as Error).message);
     } finally {

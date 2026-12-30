@@ -49,7 +49,9 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
   const transcriptRef = useRef('');
   const activeRef = useRef(false);
   const mutedRef = useRef(muted);
+  const onSendRef = useRef(onSendVoiceMessage);
   mutedRef.current = muted;
+  onSendRef.current = onSendVoiceMessage;
 
   const stopAudioMeter = useCallback(() => {
     if (rafRef.current !== null) {
@@ -149,7 +151,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
       setPhase('thinking');
       setErrorMsg(null);
       try {
-        const res = await onSendVoiceMessage(clean);
+        const res = await onSendRef.current(clean);
         if (res.error) {
           setErrorMsg(res.error);
           setPhase('error');
@@ -165,7 +167,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
         setPhase('error');
       }
     },
-    [onSendVoiceMessage, speakReply, stopAudioMeter],
+    [speakReply, stopAudioMeter],
   );
 
   const startListening = useCallback(async () => {

@@ -714,7 +714,7 @@ export function createVantaApp(
       query: q,
     });
     const documents = await db.query('SELECT * FROM knowledge_documents ORDER BY created_at DESC LIMIT 50');
-    return c.json({ records, documents });
+    return c.json({ records, memories: records, documents });
   });
 
   api.post('/memory', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
