@@ -136,7 +136,7 @@ export const SchedulerPage: React.FC<{ canManage: boolean }> = ({ canManage }) =
 
   const load = useCallback(async () => {
     try {
-      const res = await apiRequest<SchedulerOverview>('/api/v1/scheduler/overview');
+      const res = await apiRequest<SchedulerOverview>('/scheduler/overview');
       setData(res);
       setError(null);
     } catch (err) {
@@ -184,7 +184,7 @@ export const SchedulerPage: React.FC<{ canManage: boolean }> = ({ canManage }) =
       if (scheduleType === 'once') payload.runAt = new Date(runAt).toISOString();
       if (maxRuns.trim()) payload.maxRuns = Number(maxRuns);
 
-      const res = await apiRequest<{ job: ScheduledJob; duplicate: boolean }>('/api/v1/scheduler/jobs', {
+      const res = await apiRequest<{ job: ScheduledJob; duplicate: boolean }>('/scheduler/jobs', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
@@ -251,7 +251,7 @@ export const SchedulerPage: React.FC<{ canManage: boolean }> = ({ canManage }) =
                 onClick={() =>
                   void runAction('tick', async () => {
                     const res = await apiRequest<{ result: { scheduledDispatched: number; tasksProcessed: number } }>(
-                      '/api/v1/scheduler/tick',
+                      '/scheduler/tick',
                       { method: 'POST' },
                     );
                     return `Tick completed: ${res.result.scheduledDispatched} scheduled dispatched, ${res.result.tasksProcessed} task(s) claimed.`;
@@ -636,7 +636,7 @@ export const SchedulerPage: React.FC<{ canManage: boolean }> = ({ canManage }) =
                             disabled={busyId === `pause:${job.id}`}
                             onClick={() =>
                               void runAction(`pause:${job.id}`, async () => {
-                                await apiRequest(`/api/v1/scheduler/jobs/${job.id}/pause`, { method: 'POST' });
+                                await apiRequest(`/scheduler/jobs/${job.id}/pause`, { method: 'POST' });
                                 return `Paused "${job.name}".`;
                               })
                             }
@@ -651,7 +651,7 @@ export const SchedulerPage: React.FC<{ canManage: boolean }> = ({ canManage }) =
                             disabled={busyId === `resume:${job.id}` || data.killSwitch.active}
                             onClick={() =>
                               void runAction(`resume:${job.id}`, async () => {
-                                await apiRequest(`/api/v1/scheduler/jobs/${job.id}/resume`, { method: 'POST' });
+                                await apiRequest(`/scheduler/jobs/${job.id}/resume`, { method: 'POST' });
                                 return `Resumed "${job.name}".`;
                               })
                             }
@@ -666,7 +666,7 @@ export const SchedulerPage: React.FC<{ canManage: boolean }> = ({ canManage }) =
                             disabled={busyId === `requeue:${job.id}` || data.killSwitch.active}
                             onClick={() =>
                               void runAction(`requeue:${job.id}`, async () => {
-                                await apiRequest(`/api/v1/scheduler/jobs/${job.id}/requeue`, { method: 'POST' });
+                                await apiRequest(`/scheduler/jobs/${job.id}/requeue`, { method: 'POST' });
                                 return `Requeued dead-letter job "${job.name}".`;
                               })
                             }
@@ -681,7 +681,7 @@ export const SchedulerPage: React.FC<{ canManage: boolean }> = ({ canManage }) =
                             disabled={busyId === `cancel:${job.id}`}
                             onClick={() =>
                               void runAction(`cancel:${job.id}`, async () => {
-                                await apiRequest(`/api/v1/scheduler/jobs/${job.id}/cancel`, { method: 'POST' });
+                                await apiRequest(`/scheduler/jobs/${job.id}/cancel`, { method: 'POST' });
                                 return `Cancelled "${job.name}".`;
                               })
                             }

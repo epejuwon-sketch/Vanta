@@ -56,6 +56,7 @@ const NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ 
 export const App: React.FC = () => {
   const [authLoading, setAuthLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [authBypassed, setAuthBypassed] = useState(false);
   const [user, setUser] = useState<PublicUser | null>(null);
   const [page, setPage] = useState<PageId>('command');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -86,10 +87,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     void (async () => {
       try {
-        const res = await apiRequest<{ needsInitialSetup: boolean; authenticated: boolean; user: PublicUser | null }>(
-          '/auth/status',
-        );
+        const res = await apiRequest<{
+          needsInitialSetup: boolean;
+          authenticated: boolean;
+          authBypassed?: boolean;
+          user: PublicUser | null;
+        }>('/auth/status');
         setNeedsSetup(res.needsInitialSetup);
+        setAuthBypassed(Boolean(res.authBypassed));
         setUser(res.user);
         if (res.user) await loadWorkspace();
       } catch {
@@ -275,15 +280,19 @@ export const App: React.FC = () => {
           <div className="space-y-2 border-t border-slate-200/60 pt-3 px-2">
             <div className="text-xs">
               <p className="font-semibold text-slate-800 truncate">{user.displayName}</p>
-              <p className="text-[11px] text-slate-500 font-mono-tech">{user.role}</p>
+              <p className="text-[11px] text-slate-500 font-mono-tech">
+                {authBypassed ? 'preview (no-auth)' : user.role}
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="w-full flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs text-slate-600 hover:bg-rose-50 hover:text-rose-700 transition-colors"
-            >
-              <LogOut className="h-3.5 w-3.5" /> Sign Out
-            </button>
+            {!authBypassed && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="w-full flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs text-slate-600 hover:bg-rose-50 hover:text-rose-700 transition-colors"
+              >
+                <LogOut className="h-3.5 w-3.5" /> Sign Out
+              </button>
+            )}
           </div>
         </div>
       </aside>
@@ -327,17 +336,29 @@ export const App: React.FC = () => {
                 </button>
               );
             })}
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium text-rose-700"
-            >
-              <LogOut className="h-4 w-4" /> Sign Out
-            </button>
+            {!authBypassed && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium text-rose-700"
+              >
+                <LogOut className="h-4 w-4" /> Sign Out
+              </button>
+            )}
           </nav>
         )}
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+          {authBypassed && (
+            <div
+              role="status"
+              className="mb-5 rounded-2xl border border-amber-200/80 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-900"
+            >
+              <span className="font-semibold">No-Auth Cloudflare Preview:</span> Sign-in is temporarily disabled. Edge
+              storage resets on cold starts — do not enter real secrets, and adult-only financial/legal actions stay
+              blocked.
+            </div>
+          )}
           {page === 'command' && (
             <CommandPage
               killSwitchActive={killActive}
@@ -350,10 +371,10 @@ export const App: React.FC = () => {
           {page === 'overview' && <OverviewPage data={overview} onNavigate={(p) => setPage(p as PageId)} />}
           {page === 'agents' && <AgentsPage />}
           {page === 'activity' && <ActivityPage tasks={tasks} />}
-          {page === 'scheduler' && <SchedulerPage canManage={canManage} />}
+          {page === 'scheduler' && <SchedulerPage canManage={canManage || authBypassed} />}
           {page === 'caravan' && <CaravanPage />}
-          {page === 'memory' && <MemoryPage canDelete={canManage} />}
-          {page === 'integrations' && <IntegrationsPage canManage={canManage} />}
+          {page === 'memory' && <MemoryPage canDelete={canManage || authBypassed} />}
+          {page === 'integrations' && <IntegrationsPage canManage={canManage || authBypassed} />}
           {page === 'control' && <ControlPage onRefreshGlobal={() => void loadWorkspace()} />}
           {page === 'settings' && <SettingsPage onReduceMotionChange={setReduceMotion} />}
         </main>

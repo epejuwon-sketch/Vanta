@@ -20,18 +20,17 @@ In **Workers & Pages -> your Worker -> Settings -> Build**:
 - **Root directory:** `/` (repo root)
 - **Worker name:** Ensure `"name"` in `wrangler.jsonc` matches your Worker's exact name in the Cloudflare dashboard.
 
-## Fixing `405 Method Not Allowed` on `/api/v1/*`
+## How the Cloudflare Worker Works Now
 
-Static assets cannot accept `POST` requests. [`src/worker.ts`](../src/worker.ts) intercepts `/api` and `/api/*` via `run_worker_first`:
+[`src/worker.ts`](../src/worker.ts) runs a **self-contained Hono API** directly inside the Cloudflare Worker (zero Node.js built-ins):
 
-1. Deploy the VANTA Node.js backend (`src/server/index.ts`) to a Node.js host (Cloud Run, Render, Railway, Fly.io, or a VPS) with HTTPS and persistent PostgreSQL (`DATABASE_URL`).
-2. In **Cloudflare Worker -> Settings -> Variables & Secrets**, add:
-   - `BACKEND_ORIGIN` = `https://<your-backend-host>` (origin only, no trailing path).
-3. On the Node.js backend, set `VANTA_ALLOWED_ORIGINS` to your Cloudflare Worker URL (`https://<worker>.<subdomain>.workers.dev`) and `VANTA_COOKIE_SECURE=true`.
-4. Until `BACKEND_ORIGIN` is configured, `/api/*` returns a clear JSON `503` (`BACKEND_ORIGIN_NOT_CONFIGURED`) instead of `405`.
+- **Sign-in temporarily disabled:** Controlled by `"VANTA_DISABLE_AUTH_TEMP": "true"` in `wrangler.jsonc`. Flip to `"false"` to re-enable sign-in. Even while bypassed, `isAdultAuthorizer` stays `false`, so financial/legal/adult-only actions remain blocked.
+- **Storage honesty:** Edge state currently lives in **temporary Worker isolate memory** (resets on cold starts / across edge nodes). It is **not** durable PostgreSQL/D1 storage.
+- **Optional live AI:** Add `GEMINI_API_KEY` in **Cloudflare Worker -> Settings -> Variables & Secrets** (as an encrypted Secret) to enable live Gemini planning on `/api/v1/command`. Otherwise VANTA uses the deterministic local planner honestly.
+- **Optional full backend upgrade:** Set `BACKEND_ORIGIN` (`https://<your-node-server>`) in Cloudflare Worker Variables & Secrets to automatically proxy all `/api/*` requests to the full Node.js + PostgreSQL server (`src/server/index.ts`) with zero code changes.
 
 ## Important Security & Environment Notes
 
 - **Repository visibility:** `github.com/epejuwon-sketch/Vanta` is currently **PUBLIC**. Never commit secrets, passwords, `.env`, or real credentials.
-- Push local `main` to `origin/main` only when you are ready to trigger Cloudflare Workers Builds and GitHub Actions CI.
-- Always create the initial owner account through the live `/auth/setup` form (or `VANTA_BOOTSTRAP_*` server environment variables) — never hardcode credentials in source code.
+- Do **not** enter real secrets or sensitive customer data while `VANTA_DISABLE_AUTH_TEMP` is `"true"`.
+- Always create real owner accounts via the `/auth/setup` form (or `VANTA_BOOTSTRAP_*` server environment variables) once durable auth is re-enabled.
