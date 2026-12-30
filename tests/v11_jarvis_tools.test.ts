@@ -257,4 +257,32 @@ describe('VANTA JARVIS Tool Engine & Autonomous Execution', () => {
     assert.equal(json.toolSteps[0]?.name, 'dispatch_specialist_agent');
     assert.equal(json.toolSteps[0]?.status, 'blocked');
   });
+
+  it('executes get_system_status and list_tasks_and_approvals cleanly on Morning Briefing even without an AI key', async () => {
+    const db = new SqliteAdapter(':memory:');
+    await seedDatabase(db);
+    const { app } = createVantaApp(makeConfig({ openPreview: true }), db, { startWorker: false });
+
+    const createRes = await app.request('/api/v1/chat/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assistantId: 'vanta' }),
+    });
+    const { conversation } = (await createRes.json()) as { conversation: { id: string } };
+
+    const res = await app.request(`/api/v1/chat/conversations/${conversation.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Give me my full JARVIS status briefing right now' }),
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      toolSteps: Array<{ name: string; status: string; summary: string }>;
+      assistantMessage: { content: string };
+    };
+    assert.equal(json.toolSteps[0]?.name, 'get_system_status');
+    assert.equal(json.toolSteps[0]?.status, 'completed');
+    assert.match(json.toolSteps[0]?.summary ?? '', /pending approvals/i);
+    assert.match(json.assistantMessage.content, /Live Status Briefing/i);
+  });
 });

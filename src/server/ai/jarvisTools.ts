@@ -241,8 +241,8 @@ export async function gatherSystemSnapshot(ctx: JarvisToolContext): Promise<Reco
     ctx.db.query<{ id: string; objective: string; status: string; assigned_agent_id: string; updated_at: unknown }>(
       'SELECT id, objective, status, assigned_agent_id, updated_at FROM tasks ORDER BY updated_at DESC LIMIT 6',
     ),
-    ctx.db.query<{ id: string; action_type: string; status: string; agent_id: string; reason: string }>(
-      "SELECT id, action_type, status, agent_id, reason FROM approvals WHERE status = 'pending' ORDER BY created_at DESC LIMIT 6",
+    ctx.db.query<{ id: string; action_type: string; status: string; requested_by_agent_id: string; summary: string; title: string }>(
+      "SELECT id, action_type, status, requested_by_agent_id, summary, title FROM approvals WHERE status = 'pending' ORDER BY created_at DESC LIMIT 6",
     ),
     ctx.scheduler.listJobs().catch(() => []),
     ctx.memory.list({ limit: 50 }).catch(() => []),
@@ -258,7 +258,12 @@ export async function gatherSystemSnapshot(ctx: JarvisToolContext): Promise<Reco
       .filter((p) => p.id !== 'local_rule_planner')
       .map((p) => ({ id: p.id, configured: p.configured, model: p.selectedModel, health: p.healthStatus })),
     pendingApprovalsCount: approvals.length,
-    pendingApprovals: approvals.map((a) => ({ agent: a.agent_id, action: a.action_type, reason: a.reason })),
+    pendingApprovals: approvals.map((a) => ({
+      agent: a.requested_by_agent_id,
+      action: a.action_type,
+      title: a.title,
+      summary: a.summary,
+    })),
     recentTasks: tasks.map((t) => ({ agent: t.assigned_agent_id, status: t.status, objective: t.objective })),
     scheduledJobsCount: jobs.length,
     activeScheduledJobs: jobs.filter((j) => j.status === 'active').map((j) => ({
@@ -361,8 +366,8 @@ export async function executeJarvisTool(
           ctx.db.query<{ id: string; objective: string; status: string; assigned_agent_id: string; evidence_summary: string | null }>(
             'SELECT id, objective, status, assigned_agent_id, evidence_summary FROM tasks ORDER BY updated_at DESC LIMIT 10',
           ),
-          ctx.db.query<{ id: string; agent_id: string; action_type: string; status: string; reason: string }>(
-            'SELECT id, agent_id, action_type, status, reason FROM approvals ORDER BY created_at DESC LIMIT 10',
+          ctx.db.query<{ id: string; requested_by_agent_id: string; action_type: string; title: string; status: string; summary: string }>(
+            'SELECT id, requested_by_agent_id, action_type, title, status, summary FROM approvals ORDER BY created_at DESC LIMIT 10',
           ),
         ]);
         const pendingCount = approvals.filter((a) => a.status === 'pending').length;
@@ -696,9 +701,17 @@ export async function runJarvisAgentLoop(params: {
   const loopMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [...params.history];
 
   // Fast-path: preload real live status snapshot for morning/status briefings
+  let preloadedSnap: Record<string, unknown> | null = null;
   if (params.preloadBriefing) {
     const snap = await executeJarvisTool(params.ctx, { name: 'get_system_status', args: {} });
     toolSteps.push(snap.step);
+    if (snap.step.status === 'completed') {
+      try {
+        preloadedSnap = JSON.parse(snap.observation) as Record<string, unknown>;
+      } catch {
+        preloadedSnap = null;
+      }
+    }
     loopMessages.push({
       role: 'user',
       content:
@@ -735,7 +748,23 @@ export async function runJarvisAgentLoop(params: {
     if (chatRes.searchQueries?.length) searchQueries.push(...chatRes.searchQueries);
 
     if (needsApiKey) {
-      finalReply = chatRes.reply;
+      if (preloadedSnap) {
+        const b = preloadedSnap.budget as { totalProposedNgn?: number; remainingNgn?: number } | null;
+        const ks = preloadedSnap.killSwitchActive ? 'ACTIVE (paused)' : 'Standby (nominal)';
+        finalReply =
+          `### Live Status Briefing\n\n` +
+          `- **Emergency Stop:** ${ks}\n` +
+          `- **CARAVAN Status:** Pre-launch development (billing disabled)\n` +
+          `- **Persistent Memory:** ${String(preloadedSnap.memoryCount ?? 0)} records stored\n` +
+          `- **Pending Approvals:** ${String(preloadedSnap.pendingApprovalsCount ?? 0)}\n` +
+          `- **Scheduled Jobs:** ${String(preloadedSnap.scheduledJobsCount ?? 0)}\n` +
+          (b
+            ? `- **Proposed Marketing Budget:** ₦${Number(b.remainingNgn ?? 0).toLocaleString()} remaining of ₦${Number(b.totalProposedNgn ?? 0).toLocaleString()} (planning limit only)\n`
+            : '') +
+          `\nConnect a **Google Gemini**, **OpenAI**, or **Anthropic** key via **Add AI Key** so I can reason across these tools, dispatch agents, read webpages, and talk back autonomously.`;
+      } else {
+        finalReply = chatRes.reply;
+      }
       break;
     }
 
