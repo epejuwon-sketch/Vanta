@@ -92,6 +92,10 @@ export const App: React.FC = () => {
         setNeedsSetup(res.needsInitialSetup);
         setUser(res.user);
         if (res.user) await loadWorkspace();
+      } catch {
+        setAuthError(
+          'Backend API is not connected yet. Host the Node.js server (src/server/index.ts) and route /api/v1/* to sign in.',
+        );
       } finally {
         setAuthLoading(false);
       }
