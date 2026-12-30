@@ -432,7 +432,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
             </button>
           </form>
 
-          <p className="text-center text-[11px] text-slate-400">
+          <p className="text-center text-[11px] text-slate-500">
             {hasLiveAi
               ? 'VANTA can make mistakes. Verify important details.'
               : 'Ready for your AI key — click Add AI Key anytime to connect Gemini, OpenAI, or Anthropic.'}

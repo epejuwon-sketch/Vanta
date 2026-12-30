@@ -1771,6 +1771,8 @@ export function createVantaApp(
   const clientDist = path.resolve(process.cwd(), 'dist', 'client');
   if (fs.existsSync(clientDist)) {
     app.use('/assets/*', serveStatic({ root: './dist/client' }));
+    app.get('/vanta-logo.png', serveStatic({ path: './dist/client/vanta-logo.png' }));
+    app.get('/favicon.png', serveStatic({ path: './dist/client/favicon.png' }));
     app.get('*', (c) => {
       if (c.req.path.startsWith('/api/')) {
         return c.json({ error: 'API route not found.' }, 404);
