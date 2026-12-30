@@ -1,14 +1,14 @@
 @import "tailwindcss";
 
 :root {
-  --bg-base: #eef2f7;
+  --bg-base: #cfd8e5;
   --bg-surface: rgba(255, 255, 255, 0.72);
-  --bg-surface-strong: rgba(255, 255, 255, 0.88);
-  --border-glass: rgba(255, 255, 255, 0.88);
-  --border-subtle: rgba(148, 163, 184, 0.22);
+  --bg-surface-strong: rgba(255, 255, 255, 0.92);
+  --border-glass: rgba(255, 255, 255, 0.85);
+  --border-subtle: rgba(100, 116, 139, 0.18);
   --text-primary: #0f1d33;
-  --text-secondary: #485b78;
-  --text-muted: #6c7f99;
+  --text-secondary: #435570;
+  --text-muted: #64748b;
   --accent-ice: #0284c7;
   --accent-aurora: #38bdf8;
   --accent-deep: #1d4ed8;
@@ -32,10 +32,11 @@ body {
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   color: var(--text-primary);
   background:
-    radial-gradient(ellipse 90% 60% at 15% 0%, rgba(186, 230, 253, 0.62) 0%, transparent 60%),
-    radial-gradient(ellipse 70% 55% at 88% 12%, rgba(219, 234, 254, 0.72) 0%, transparent 58%),
-    radial-gradient(ellipse 80% 65% at 50% 100%, rgba(207, 250, 254, 0.42) 0%, transparent 60%),
-    linear-gradient(180deg, #f3f6fb 0%, #eaf0f7 55%, #eef3f9 100%);
+    radial-gradient(ellipse 95% 65% at 50% 28%, rgba(255, 255, 255, 0.58) 0%, transparent 62%),
+    radial-gradient(ellipse 75% 55% at 15% 10%, rgba(220, 232, 248, 0.78) 0%, transparent 58%),
+    radial-gradient(ellipse 75% 55% at 88% 15%, rgba(214, 224, 242, 0.72) 0%, transparent 56%),
+    radial-gradient(ellipse 90% 60% at 50% 100%, rgba(168, 184, 210, 0.65) 0%, transparent 65%),
+    linear-gradient(180deg, #dbe2ec 0%, #c4d0e2 52%, #b0bfd4 100%);
   background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
 }
@@ -46,53 +47,100 @@ body {
 
 .glass-panel {
   background: var(--bg-surface);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
   border: 1px solid var(--border-glass);
   box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.9) inset,
-    0 10px 34px rgba(15, 35, 72, 0.055),
-    0 2px 6px rgba(15, 35, 72, 0.03);
+    0 1px 0 rgba(255, 255, 255, 0.92) inset,
+    0 12px 36px rgba(15, 35, 72, 0.08),
+    0 2px 8px rgba(15, 35, 72, 0.04);
 }
 
 .glass-card-subtle {
-  background: rgba(255, 255, 255, 0.56);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(255, 255, 255, 0.58);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--border-subtle);
 }
 
-@keyframes orbBreathe {
+/* ===== Living VANTA Pearl Orb Animations (matches reference design) ===== */
+@keyframes vantaFloat {
+  0%,
+  100% {
+    transform: translateY(0px) scale(1);
+  }
+  50% {
+    transform: translateY(-10px) scale(1.018);
+  }
+}
+
+@keyframes vantaShadowPulse {
   0%,
   100% {
     transform: scale(1);
-    box-shadow:
-      0 0 0 1px rgba(255, 255, 255, 0.7) inset,
-      0 0 42px rgba(56, 189, 248, 0.32),
-      0 18px 48px rgba(29, 78, 216, 0.14);
+    opacity: 0.42;
   }
   50% {
-    transform: scale(1.035);
-    box-shadow:
-      0 0 0 1px rgba(255, 255, 255, 0.85) inset,
-      0 0 64px rgba(56, 189, 248, 0.45),
-      0 22px 58px rgba(2, 132, 199, 0.18);
+    transform: scale(0.86);
+    opacity: 0.28;
   }
 }
 
-@keyframes auroraShift {
+@keyframes vantaCloudA {
   0% {
-    background-position: 0% 50%;
+    transform: translate(-18%, -14%) scale(1) rotate(0deg);
   }
-  50% {
-    background-position: 100% 50%;
+  33% {
+    transform: translate(16%, -6%) scale(1.12) rotate(120deg);
+  }
+  66% {
+    transform: translate(-8%, 18%) scale(0.95) rotate(240deg);
   }
   100% {
-    background-position: 0% 50%;
+    transform: translate(-18%, -14%) scale(1) rotate(360deg);
   }
 }
 
-@keyframes orbSpin {
+@keyframes vantaCloudB {
+  0% {
+    transform: translate(18%, -16%) scale(1.08) rotate(0deg);
+  }
+  35% {
+    transform: translate(-14%, 14%) scale(0.96) rotate(-130deg);
+  }
+  70% {
+    transform: translate(10%, 16%) scale(1.14) rotate(-250deg);
+  }
+  100% {
+    transform: translate(18%, -16%) scale(1.08) rotate(-360deg);
+  }
+}
+
+@keyframes vantaCloudC {
+  0% {
+    transform: translate(0%, 20%) scale(1.02);
+  }
+  50% {
+    transform: translate(-16%, -14%) scale(1.16);
+  }
+  100% {
+    transform: translate(0%, 20%) scale(1.02);
+  }
+}
+
+@keyframes vantaCoreBreathe {
+  0%,
+  100% {
+    transform: scale(0.96);
+    opacity: 0.88;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+@keyframes vantaSwirlSpin {
   from {
     transform: rotate(0deg);
   }
@@ -101,37 +149,130 @@ body {
   }
 }
 
-.vanta-orb-core {
-  background: radial-gradient(circle at 30% 28%, #ffffff 0%, #e0f2fe 26%, #7dd3fc 56%, #2563eb 100%);
-  background-size: 160% 160%;
-  animation: orbBreathe 6s ease-in-out infinite, auroraShift 12s ease infinite;
+@keyframes vantaRipple {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.26);
+    opacity: 0;
+  }
 }
 
-.vanta-orb-stopped {
-  background: radial-gradient(circle at 32% 28%, #fff1f2 0%, #fecdd3 35%, #fb7185 72%, #9f1239 100%);
-  box-shadow: 0 0 38px rgba(225, 29, 72, 0.28), 0 14px 36px rgba(136, 19, 55, 0.15);
+@keyframes vantaLogoSlowSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
 }
 
-.vanta-orb-approval {
-  background: radial-gradient(circle at 32% 28%, #fffbeb 0%, #fde68a 34%, #38bdf8 76%, #1d4ed8 100%);
-  animation: orbBreathe 4s ease-in-out infinite;
+.vanta-orb-float {
+  animation: vantaFloat 6.5s ease-in-out infinite;
 }
 
-.vanta-orb-ring {
-  animation: orbSpin 22s linear infinite;
+.vanta-orb-float-busy {
+  animation: vantaFloat 2.8s ease-in-out infinite;
+}
+
+.vanta-orb-shadow {
+  animation: vantaShadowPulse 6.5s ease-in-out infinite;
+}
+
+.vanta-orb-shell {
+  background: radial-gradient(
+    circle at 50% 48%,
+    rgba(255, 255, 255, 0.25) 0%,
+    rgba(244, 248, 255, 0.42) 56%,
+    rgba(222, 232, 246, 0.72) 82%,
+    rgba(255, 255, 255, 0.94) 100%
+  );
+  box-shadow:
+    inset 0 2px 18px rgba(255, 255, 255, 0.95),
+    inset 0 -18px 36px rgba(148, 169, 204, 0.34),
+    0 24px 60px rgba(96, 118, 156, 0.22),
+    0 4px 18px rgba(255, 255, 255, 0.55);
+}
+
+.vanta-aurora-layer-a {
+  animation: vantaCloudA 13s ease-in-out infinite;
+}
+
+.vanta-aurora-layer-b {
+  animation: vantaCloudB 16s ease-in-out infinite;
+}
+
+.vanta-aurora-layer-c {
+  animation: vantaCloudC 11s ease-in-out infinite;
+}
+
+.vanta-aurora-swirl {
+  animation: vantaSwirlSpin 18s linear infinite;
+}
+
+.vanta-aurora-core {
+  animation: vantaCoreBreathe 5.5s ease-in-out infinite;
+}
+
+.vanta-orb-busy .vanta-aurora-layer-a {
+  animation-duration: 5.5s;
+}
+.vanta-orb-busy .vanta-aurora-layer-b {
+  animation-duration: 6.5s;
+}
+.vanta-orb-busy .vanta-aurora-layer-c {
+  animation-duration: 4.5s;
+}
+.vanta-orb-busy .vanta-aurora-swirl {
+  animation-duration: 6s;
+}
+
+.vanta-listen-ripple {
+  animation: vantaRipple 1.8s ease-out infinite;
+}
+
+.vanta-logo-alive {
+  animation: vantaLogoSlowSpin 28s linear infinite;
+}
+
+.vanta-pill-bar {
+  background: rgba(250, 252, 255, 0.9);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.96);
+  box-shadow:
+    0 12px 32px rgba(68, 88, 122, 0.16),
+    0 2px 6px rgba(68, 88, 122, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vanta-orb-core,
-  .vanta-orb-approval,
-  .vanta-orb-ring {
+  .vanta-orb-float,
+  .vanta-orb-float-busy,
+  .vanta-orb-shadow,
+  .vanta-aurora-layer-a,
+  .vanta-aurora-layer-b,
+  .vanta-aurora-layer-c,
+  .vanta-aurora-swirl,
+  .vanta-aurora-core,
+  .vanta-listen-ripple,
+  .vanta-logo-alive {
     animation: none !important;
   }
 }
 
-.reduce-motion .vanta-orb-core,
-.reduce-motion .vanta-orb-approval,
-.reduce-motion .vanta-orb-ring {
+.reduce-motion .vanta-orb-float,
+.reduce-motion .vanta-orb-float-busy,
+.reduce-motion .vanta-orb-shadow,
+.reduce-motion .vanta-aurora-layer-a,
+.reduce-motion .vanta-aurora-layer-b,
+.reduce-motion .vanta-aurora-layer-c,
+.reduce-motion .vanta-aurora-swirl,
+.reduce-motion .vanta-aurora-core,
+.reduce-motion .vanta-listen-ripple,
+.reduce-motion .vanta-logo-alive {
   animation: none !important;
 }
 
