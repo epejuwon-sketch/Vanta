@@ -133,7 +133,7 @@ export function createVantaApp(
     },
     caravanOrigin,
   );
-  const agentRunner = new AgentRunner(db, vault);
+  const agentRunner = new AgentRunner(db, vault, aiRouter);
   const schedulerConfig = options?.schedulerConfig ?? loadSchedulerConfig();
   const metrics = new RuntimeMetrics();
   const engine = new AutonomyEngine(db, policy, aiRouter, agentRunner, {
@@ -882,6 +882,151 @@ export function createVantaApp(
     return c.json({ verification: result }, result.status === 'failed' ? 502 : 200);
   });
 
+  // Save an encrypted AI provider API key (e.g., Google Gemini) into the AES-256-GCM vault and hot-reload AIRouter.
+  api.put('/ai/providers/:id/key', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    const providerId = c.req.param('id');
+    if (providerId !== 'gemini' && providerId !== 'openai' && providerId !== 'anthropic') {
+      return c.json({ error: `Unsupported AI provider '${providerId}'. Expected gemini, openai, or anthropic.` }, 400);
+    }
+    try {
+      const body = (await c.req.json()) as { apiKey?: string; verifyNow?: boolean };
+      const apiKey = body.apiKey?.trim() ?? '';
+      const stored = await vault.storeAiProviderKey(providerId, apiKey, c.get('user').id);
+      aiRouter.setProviderApiKey(providerId, apiKey);
+
+      let verification = null;
+      if (body.verifyNow !== false && providerId === 'gemini' && !(await policy.getKillSwitchState()).active) {
+        verification = await aiRouter.verifyProviderLive(providerId, c.get('user').id, {
+          mode: 'metadata_health_check',
+        });
+      }
+
+      return c.json({
+        ok: true,
+        providerId,
+        keyVersion: stored.keyVersion,
+        updatedAt: stored.updatedAt,
+        providers: aiRouter.listProviderStatuses(),
+        providerKeyMeta: await vault.listAiProviderKeyMeta(),
+        verification,
+      });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  api.delete('/ai/providers/:id/key', requireRole(['owner', 'adult_authorizer']), async (c) => {
+    const providerId = c.req.param('id');
+    if (providerId !== 'gemini' && providerId !== 'openai' && providerId !== 'anthropic') {
+      return c.json({ error: `Unsupported AI provider '${providerId}'.` }, 400);
+    }
+    await vault.removeAiProviderKey(providerId, c.get('user').id);
+    aiRouter.setProviderApiKey(providerId, null);
+    return c.json({
+      ok: true,
+      providerId,
+      providers: aiRouter.listProviderStatuses(),
+      providerKeyMeta: await vault.listAiProviderKeyMeta(),
+    });
+  });
+
+  // Run any specialist agent directly through PolicyEngine, KillSwitch, and AgentRunner.
+  api.post('/agents/:id/run', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
+    const agentId = c.req.param('id') as AgentSummary['id'];
+    const validAgents = ['growth', 'sales', 'marketing', 'research', 'engineering', 'finance', 'customer_ops', 'governance'];
+    if (!validAgents.includes(agentId)) {
+      return c.json({ error: `Unknown agent '${agentId}'.` }, 400);
+    }
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'Global emergency kill switch is active. Agent execution is paused.' }, 409);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { prompt?: string };
+      const prompt = (body.prompt ?? '').trim() || `Run ${agentId} operational check and CARAVAN briefing`;
+      const { inspectUntrustedText } = await import('./policy/promptGuard.js');
+      const guard = inspectUntrustedText(prompt);
+      if (guard.flagged) {
+        await recordAuditEvent(db, {
+          actorId: c.get('user').id,
+          actorType: 'user',
+          action: 'agent.direct_run_blocked_injection',
+          resourceType: 'agent',
+          resourceId: agentId,
+          outcome: 'denied',
+          metadata: { reasons: guard.reasons },
+        });
+        return c.json({ error: `Prompt blocked by injection guard: ${guard.reasons.join('; ')}` }, 400);
+      }
+      if (/\b(transfer money|send payment|wire funds|purchase|deploy to production|delete database|override policy)\b/i.test(prompt)) {
+        await recordAuditEvent(db, {
+          actorId: c.get('user').id,
+          actorType: 'user',
+          action: 'agent.direct_run_blocked_policy',
+          resourceType: 'agent',
+          resourceId: agentId,
+          outcome: 'denied',
+        });
+        return c.json({ error: 'Restricted action blocked. Use Command Centre so the Policy Engine can route it for approval.' }, 403);
+      }
+      const taskId = uid();
+      const ts = nowIso();
+      await db.execute(
+        `INSERT INTO tasks (
+           id, workspace_id, objective, description, priority, mode, assigned_agent_id,
+           status, required_permissions_json, dependencies_json, action_type, risk_tier,
+           idempotency_key, planner_provider, classification, verification_status,
+           created_by, created_at, updated_at
+         ) VALUES (?, 'caravan', ?, ?, 'medium', 'execute', ?, 'running', '[]', '[]', ?, 'low', ?, ?, 'verified_result', 'pending', ?, ?, ?)`,
+        [
+          taskId,
+          prompt.slice(0, 140),
+          prompt,
+          agentId,
+          `${agentId}.direct_run`,
+          `direct-${taskId}`,
+          aiRouter.listProviderStatuses().find((p) => p.id === 'gemini' && p.configured) ? 'gemini' : 'local_rule_planner',
+          c.get('user').id,
+          ts,
+          ts,
+        ],
+      );
+      const stepResult = await agentRunner.executeStep({
+        taskId,
+        agentId,
+        actionType: `${agentId}.direct_run`,
+        title: prompt.slice(0, 140),
+        description: prompt,
+      });
+      await db.execute(
+        `UPDATE tasks
+         SET status = ?, verification_status = ?, evidence_summary = ?, final_outcome = ?,
+             planner_provider = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          stepResult.success ? 'completed' : 'failed',
+          stepResult.success ? 'verified' : 'failed',
+          stepResult.evidenceSummary,
+          String(stepResult.output.deliverable ?? stepResult.evidenceSummary).slice(0, 4000),
+          String(stepResult.output.generatedBy ?? 'local_deterministic').split(':')[0],
+          nowIso(),
+          taskId,
+        ],
+      );
+      await recordAuditEvent(db, {
+        actorId: c.get('user').id,
+        actorType: 'user',
+        action: 'agent.direct_run',
+        resourceType: 'agent',
+        resourceId: agentId,
+        outcome: stepResult.success ? 'success' : 'failure',
+        metadata: { taskId, generatedBy: stepResult.output.generatedBy ?? 'local_deterministic' },
+      });
+      return c.json({ agentId, taskId, result: stepResult });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
   // v0.4 Hosted database diagnostics (never exposes DATABASE_URL or credentials)
   api.get('/diagnostics/database', requireRole(['owner', 'adult_authorizer', 'operator']), async (c) => {
     const diagnostics = await collectDatabaseDiagnostics(db, config, policy, {
@@ -1054,6 +1199,7 @@ export function createVantaApp(
     return c.json({
       settings: await auth.getSettings(user.id),
       providers: aiRouter.listProviderStatuses(),
+      providerKeyMeta: await vault.listAiProviderKeyMeta(),
       security: {
         masterKeyIsEphemeral: config.masterKeyIsEphemeral,
         cookieSecure: config.cookieSecure,

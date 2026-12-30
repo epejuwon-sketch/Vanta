@@ -61,11 +61,16 @@ export class AIRouter {
     }
   >();
 
+  private readonly appConfig: AppConfig;
+  private readonly usingCustomProviders: boolean;
+
   constructor(
     private readonly db: DatabaseAdapter,
     config: AppConfig,
     customProviders?: AIProviderAdapter[],
   ) {
+    this.appConfig = config;
+    this.usingCustomProviders = Boolean(customProviders);
     const list: AIProviderAdapter[] = customProviders ?? [
       new GeminiProvider(config.aiKeys.gemini, config.defaultModels.gemini),
       new OpenAIProvider(config.aiKeys.openai, config.defaultModels.openai),
@@ -83,9 +88,107 @@ export class AIRouter {
         lastVerifiedAt: null,
         lastHealthCheckAt: null,
         lastFailureCategory: configured ? null : 'missing_credentials',
-        lastError: configured ? null : 'API key not configured in server environment.',
+        lastError: configured ? null : 'API key not configured in server environment or vault.',
       });
     }
+  }
+
+  public setProviderApiKey(providerId: 'gemini' | 'openai' | 'anthropic', apiKey: string | null): void {
+    if (this.usingCustomProviders) return;
+    const effective = apiKey?.trim() || this.appConfig.aiKeys[providerId] || null;
+    const model = this.appConfig.defaultModels[providerId];
+    const next: AIProviderAdapter =
+      providerId === 'gemini'
+        ? new GeminiProvider(effective, model)
+        : providerId === 'openai'
+          ? new OpenAIProvider(effective, model)
+          : new AnthropicProvider(effective, model);
+    this.providers.set(providerId, next);
+    const configured = next.isConfigured();
+    this.healthState.set(providerId, {
+      status: configured ? 'unknown' : 'unavailable',
+      connected: false,
+      verified: false,
+      lastVerifiedAt: null,
+      lastHealthCheckAt: null,
+      lastFailureCategory: configured ? null : 'missing_credentials',
+      lastError: configured ? null : 'API key not configured in server environment or vault.',
+    });
+  }
+
+  public async hydrateVaultKeys(vault: {
+    getAiProviderKey(id: 'gemini' | 'openai' | 'anthropic'): Promise<string | null>;
+  }): Promise<void> {
+    if (this.usingCustomProviders) return;
+    for (const id of ['gemini', 'openai', 'anthropic'] as const) {
+      try {
+        const stored = await vault.getAiProviderKey(id);
+        if (stored) {
+          this.setProviderApiKey(id, stored);
+        }
+      } catch {
+        // Non-fatal: continue with environment variable key if present
+      }
+    }
+  }
+
+  public async generateAgentDeliverable(options: {
+    agentId: string;
+    systemPrompt: string;
+    userPrompt: string;
+    taskId?: string | null;
+    temperature?: number;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<{ provider: AIProviderId; model: string; text: string } | null> {
+    const gemini = this.providers.get('gemini');
+    if (gemini instanceof GeminiProvider && gemini.isConfigured()) {
+      try {
+        const res = await gemini.generateText({
+          systemPrompt: options.systemPrompt,
+          userPrompt: options.userPrompt,
+          model: gemini.defaultModel,
+          temperature: options.temperature ?? 0.3,
+          maxTokens: options.maxTokens ?? 1200,
+          timeoutMs: options.timeoutMs ?? 20_000,
+        });
+        await this.recordUsage({
+          provider: res.provider,
+          model: res.model,
+          inputTokens: res.inputTokens,
+          outputTokens: res.outputTokens,
+          estimatedCostUsd: res.estimatedCostUsd,
+          latencyMs: res.latencyMs,
+          success: true,
+          errorMessage: null,
+        });
+        const ts = nowIso();
+        this.healthState.set('gemini', {
+          status: 'healthy',
+          connected: true,
+          verified: true,
+          lastVerifiedAt: ts,
+          lastHealthCheckAt: ts,
+          lastFailureCategory: null,
+          lastError: null,
+        });
+        return { provider: res.provider, model: res.model, text: res.rawText };
+      } catch (err) {
+        const message = redactSecrets((err as Error).message || 'Gemini generation error');
+        await this.recordUsage({
+          provider: 'gemini',
+          model: gemini.defaultModel,
+          inputTokens: 0,
+          outputTokens: 0,
+          estimatedCostUsd: 0,
+          latencyMs: 0,
+          success: false,
+          errorMessage: message,
+        });
+        return null;
+      }
+    }
+    return null;
   }
 
   public async hydrateVerificationState(): Promise<void> {

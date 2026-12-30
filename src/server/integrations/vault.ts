@@ -127,13 +127,129 @@ export class IntegrationsVault {
   }
 
   public async list(): Promise<IntegrationRecord[]> {
-    const rows = await this.db.query<IntegrationRow>('SELECT * FROM integrations ORDER BY category, name');
+    const rows = await this.db.query<IntegrationRow>(
+      "SELECT * FROM integrations WHERE id NOT LIKE 'ai_provider_%' ORDER BY category, name",
+    );
     return rows.map((r) => this.mapIntegration(r));
   }
 
   public async get(id: string): Promise<IntegrationRecord | null> {
     const row = await this.db.queryOne<IntegrationRow>('SELECT * FROM integrations WHERE id = ?', [id]);
     return row ? this.mapIntegration(row) : null;
+  }
+
+  public async storeAiProviderKey(
+    providerId: 'gemini' | 'openai' | 'anthropic',
+    apiKey: string,
+    actorId: string,
+  ): Promise<{ keyVersion: string; updatedAt: string }> {
+    const trimmed = apiKey.trim();
+    if (trimmed.length < 12 || trimmed.length > 512) {
+      throw new Error('API key length looks invalid (expected 12–512 characters).');
+    }
+    if (/\s/.test(trimmed)) {
+      throw new Error('API key must not contain whitespace.');
+    }
+    const rowId = `ai_provider_${providerId}`;
+    const labelMap = { gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic' } as const;
+    const { ciphertext, keyId } = this.keyring.encrypt(JSON.stringify({ apiKey: trimmed }));
+    const ts = nowIso();
+    const existing = await this.db.queryOne<{ id: string }>('SELECT id FROM integrations WHERE id = ?', [rowId]);
+    if (existing) {
+      await this.db.execute(
+        `UPDATE integrations
+         SET encrypted_credentials = ?, key_version = ?, auth_status = 'unauthenticated',
+             capability_status = 'awaiting_configuration', health_status = 'unknown',
+             last_error = 'API key saved (encrypted). Run Verify Live to confirm.', updated_at = ?
+         WHERE id = ?`,
+        [ciphertext, keyId, ts, rowId],
+      );
+    } else {
+      await this.db.execute(
+        `INSERT INTO integrations (
+           id, name, category, description, connection_status, auth_status, capability_status,
+           health_status, supported_actions_json, unsupported_notes, granted_permissions_json,
+           requires_oauth, encrypted_credentials, key_version, disabled, last_error, updated_at
+         ) VALUES (?, ?, 'ai_provider', ?, 'disconnected', 'unauthenticated', 'awaiting_configuration',
+                   'unknown', '["ai.plan","ai.agent_analysis"]', 'Internal server-side AI key only.', '["ai.read"]',
+                   ?, ?, ?, ?, 'API key saved (encrypted). Run Verify Live to confirm.', ?)`,
+        [
+          rowId,
+          `${labelMap[providerId]} API Key`,
+          `Encrypted server-side API key for ${labelMap[providerId]}. Never exposed to the browser.`,
+          this.db.toBool(false),
+          ciphertext,
+          keyId,
+          this.db.toBool(false),
+          ts,
+        ],
+      );
+    }
+    await recordAuditEvent(this.db, {
+      actorId,
+      actorType: 'user',
+      action: 'ai_provider.key_stored',
+      resourceType: 'ai_provider',
+      resourceId: providerId,
+      outcome: 'success',
+      metadata: { keyVersion: keyId, keyLength: trimmed.length },
+    });
+    return { keyVersion: keyId, updatedAt: ts };
+  }
+
+  public async getAiProviderKey(providerId: 'gemini' | 'openai' | 'anthropic'): Promise<string | null> {
+    const row = await this.db.queryOne<{ encrypted_credentials: string | null }>(
+      'SELECT encrypted_credentials FROM integrations WHERE id = ?',
+      [`ai_provider_${providerId}`],
+    );
+    if (!row?.encrypted_credentials) return null;
+    try {
+      const { plaintext } = this.keyring.decrypt(row.encrypted_credentials);
+      const parsed = JSON.parse(plaintext) as { apiKey?: string };
+      return parsed.apiKey?.trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  public async removeAiProviderKey(providerId: 'gemini' | 'openai' | 'anthropic', actorId: string): Promise<void> {
+    const rowId = `ai_provider_${providerId}`;
+    await this.db.execute(
+      `UPDATE integrations
+       SET encrypted_credentials = NULL, key_version = NULL, auth_status = 'not_configured',
+           health_status = 'unavailable', last_error = 'API key removed by operator.', updated_at = ?
+       WHERE id = ?`,
+      [nowIso(), rowId],
+    );
+    await recordAuditEvent(this.db, {
+      actorId,
+      actorType: 'user',
+      action: 'ai_provider.key_removed',
+      resourceType: 'ai_provider',
+      resourceId: providerId,
+      outcome: 'success',
+    });
+  }
+
+  public async listAiProviderKeyMeta(): Promise<
+    Array<{ providerId: 'gemini' | 'openai' | 'anthropic'; hasVaultKey: boolean; keyVersion: string | null; updatedAt: string | null }>
+  > {
+    const rows = await this.db.query<{
+      id: string;
+      encrypted_credentials: string | null;
+      key_version: string | null;
+      updated_at: unknown;
+    }>("SELECT id, encrypted_credentials, key_version, updated_at FROM integrations WHERE id LIKE 'ai_provider_%'");
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    return (['gemini', 'openai', 'anthropic'] as const).map((providerId) => {
+      const r = byId.get(`ai_provider_${providerId}`);
+      return {
+        providerId,
+        hasVaultKey: Boolean(r?.encrypted_credentials),
+        keyVersion: r?.key_version ?? null,
+        updatedAt: r ? this.db.toIso(r.updated_at) : null,
+      };
+    });
   }
 
   public async storeCredentials(

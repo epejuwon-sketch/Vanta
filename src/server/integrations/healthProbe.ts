@@ -50,7 +50,7 @@ export class IntegrationHealthProbeRunner {
       }>(
         `SELECT id, encrypted_credentials, token_expires_at, next_probe_at, probe_backoff_failures, disabled
          FROM integrations
-         WHERE encrypted_credentials IS NOT NULL`,
+         WHERE encrypted_credentials IS NOT NULL AND id NOT LIKE 'ai_provider_%'`,
       );
 
       const outcomes: ProbeOutcome[] = [];

@@ -326,25 +326,48 @@ export const CommandPage: React.FC<CommandPageProps> = ({
               </div>
 
               {activeTask.steps && activeTask.steps.length > 0 && (
-                <ol className="space-y-2">
-                  {activeTask.steps.map((s) => (
-                    <li
-                      key={s.id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border border-slate-200/60 bg-white/60 px-3.5 py-2.5 text-xs"
-                    >
-                      <div className="space-y-0.5">
-                        <p className="font-medium text-slate-800">
-                          {s.stepOrder}. {s.title}
-                        </p>
-                        <p className="text-slate-500">
-                          Agent: <span className="font-medium text-slate-700">{s.agentId}</span> · Action:{' '}
-                          <span className="font-mono-tech">{s.actionType}</span>
-                        </p>
-                        {s.evidenceSummary && <p className="text-emerald-700">{s.evidenceSummary}</p>}
-                      </div>
-                      <StatusBadge status={s.status} />
-                    </li>
-                  ))}
+                <ol className="space-y-2.5">
+                  {activeTask.steps.map((s) => {
+                    let deliverable: string | null = null;
+                    let generatedBy: string | null = null;
+                    if (s.outputJson) {
+                      try {
+                        const parsed = JSON.parse(s.outputJson) as { deliverable?: unknown; generatedBy?: unknown };
+                        if (typeof parsed.deliverable === 'string') deliverable = parsed.deliverable;
+                        if (typeof parsed.generatedBy === 'string') generatedBy = parsed.generatedBy;
+                      } catch {
+                        // ignore non-JSON
+                      }
+                    }
+                    return (
+                      <li
+                        key={s.id}
+                        className="rounded-2xl border border-slate-200/60 bg-white/60 px-3.5 py-3 text-xs space-y-2"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="space-y-0.5">
+                            <p className="font-medium text-slate-800">
+                              {s.stepOrder}. {s.title}
+                            </p>
+                            <p className="text-slate-500">
+                              Agent: <span className="font-medium text-slate-700">{s.agentId}</span> · Action:{' '}
+                              <span className="font-mono-tech">{s.actionType}</span>
+                              {generatedBy && (
+                                <span className="ml-2 font-mono-tech text-[10px] text-sky-700">{generatedBy}</span>
+                              )}
+                            </p>
+                            {s.evidenceSummary && <p className="text-emerald-700">{s.evidenceSummary}</p>}
+                          </div>
+                          <StatusBadge status={s.status} />
+                        </div>
+                        {deliverable && (
+                          <pre className="whitespace-pre-wrap rounded-xl bg-white/85 border border-slate-200/70 p-3 text-[11px] leading-relaxed text-slate-800 font-sans">
+                            {deliverable}
+                          </pre>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ol>
               )}
             </div>
