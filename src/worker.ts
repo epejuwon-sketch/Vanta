@@ -488,7 +488,7 @@ function classifyAgent(command: string): AgentId {
 
 function buildProviderStatuses(env: WorkerEnv): AIProviderStatus[] {
   const geminiKey = Boolean(env.GEMINI_API_KEY?.trim());
-  const geminiModel = env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+  const geminiModel = env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
   return [
     {
       id: 'local_rule_planner',
@@ -511,7 +511,7 @@ function buildProviderStatuses(env: WorkerEnv): AIProviderStatus[] {
       verified: false,
       capabilityStatus: geminiKey ? 'partially_operational' : 'awaiting_configuration',
       selectedModel: geminiModel,
-      availableModels: ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+      availableModels: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'],
       healthStatus: geminiKey ? 'unknown' : 'unavailable',
       lastError: geminiKey ? null : 'GEMINI_API_KEY secret is not configured in Cloudflare Worker settings.',
       nextRecommendedAction: geminiKey
@@ -623,7 +623,7 @@ function budgetTotals() {
 async function runGeminiIfConfigured(command: string, env: WorkerEnv): Promise<{ text: string; model: string } | null> {
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
-  const model = env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+  const model = env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12_000);

@@ -241,7 +241,7 @@ export function createVantaApp(
         );
         await db.execute(
           `INSERT INTO user_settings (user_id, preferred_provider, preferred_model, updated_at)
-           VALUES ('open-preview-owner', 'gemini', 'gemini-4-hydrogen', ?)`,
+           VALUES ('open-preview-owner', 'gemini', 'gemini-3.5-flash-lite', ?)`,
           [ts],
         );
       } catch {

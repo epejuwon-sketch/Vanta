@@ -90,6 +90,22 @@ export const VantaOrb: React.FC<VantaOrbProps> = ({
       aria-label={`VANTA orb status: ${stateText}`}
     >
       <div className={`relative flex items-center justify-center ${isBusy ? 'vanta-orb-float-busy vanta-orb-busy' : 'vanta-orb-float'}`}>
+        {/* Soft outer breathing aurora glow */}
+        <div
+          className="vanta-orb-aura pointer-events-none absolute h-64 w-64 sm:h-76 sm:w-76 rounded-full blur-3xl opacity-70"
+          style={{ background: palette.swirl }}
+        />
+
+        {/* Rotating iridescent orbital shimmer ring */}
+        <div
+          className="vanta-orb-ring pointer-events-none absolute h-[15.75rem] w-[15.75rem] sm:h-[18.75rem] sm:w-[18.75rem] rounded-full opacity-70"
+          style={{
+            background: palette.swirl,
+            WebkitMask: 'radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px))',
+            mask: 'radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px))',
+          }}
+        />
+
         {/* Soft voice-listening ripples */}
         {listening && (
           <>
@@ -103,23 +119,23 @@ export const VantaOrb: React.FC<VantaOrbProps> = ({
 
         {/* Main luminous frosted glass pearl */}
         <div className="vanta-orb-shell relative h-60 w-60 sm:h-72 sm:w-72 rounded-full overflow-hidden">
-          {/* Slow rotating iridescent aurora haze */}
+          {/* Rotating iridescent aurora haze */}
           <div
-            className="vanta-aurora-swirl absolute -inset-6 rounded-full opacity-75 blur-2xl"
+            className="vanta-aurora-swirl absolute -inset-6 rounded-full opacity-85 blur-2xl"
             style={{ background: palette.swirl }}
           />
 
           {/* Three independent drifting plasma clouds */}
           <div
-            className="vanta-aurora-layer-a absolute -inset-4 rounded-full blur-2xl mix-blend-multiply opacity-80"
+            className="vanta-aurora-layer-a absolute -inset-4 rounded-full blur-2xl mix-blend-multiply dark:mix-blend-screen opacity-90"
             style={{ background: palette.cloudA }}
           />
           <div
-            className="vanta-aurora-layer-b absolute -inset-4 rounded-full blur-2xl mix-blend-multiply opacity-85"
+            className="vanta-aurora-layer-b absolute -inset-4 rounded-full blur-2xl mix-blend-multiply dark:mix-blend-screen opacity-95"
             style={{ background: palette.cloudB }}
           />
           <div
-            className="vanta-aurora-layer-c absolute -inset-6 rounded-full blur-2xl opacity-75"
+            className="vanta-aurora-layer-c absolute -inset-6 rounded-full blur-2xl opacity-85 dark:mix-blend-screen"
             style={{ background: palette.cloudC }}
           />
 
@@ -128,7 +144,7 @@ export const VantaOrb: React.FC<VantaOrbProps> = ({
             className="vanta-aurora-core absolute inset-[16%] rounded-full blur-2xl"
             style={{
               background:
-                'radial-gradient(circle at 46% 44%, rgba(255,255,255,0.98) 0%, rgba(255,255,255,0.78) 42%, rgba(255,255,255,0.12) 78%, transparent 100%)',
+                'radial-gradient(circle at 46% 44%, rgba(255,255,255,0.98) 0%, rgba(255,255,255,0.72) 42%, rgba(255,255,255,0.12) 78%, transparent 100%)',
             }}
           />
 
@@ -137,8 +153,8 @@ export const VantaOrb: React.FC<VantaOrbProps> = ({
             className="pointer-events-none absolute inset-0 rounded-full"
             style={{
               boxShadow:
-                'inset 0 0 26px 8px rgba(255,255,255,0.78), inset 0 12px 24px rgba(255,255,255,0.9), inset 0 -14px 28px rgba(132,155,194,0.28)',
-              border: '1.5px solid rgba(255,255,255,0.88)',
+                'inset 0 0 26px 8px rgba(255,255,255,0.72), inset 0 12px 24px rgba(255,255,255,0.85), inset 0 -14px 28px rgba(132,155,194,0.28)',
+              border: '1.5px solid rgba(255,255,255,0.82)',
             }}
           />
 
@@ -159,7 +175,7 @@ export const VantaOrb: React.FC<VantaOrbProps> = ({
       </div>
 
       {showStatusPill && (
-        <div className="mt-3 inline-flex items-center gap-2 rounded-full border border-white/80 bg-white/60 px-3.5 py-1 text-[11px] font-medium text-slate-700 shadow-sm backdrop-blur-md">
+        <div className="mt-3 inline-flex items-center gap-2 rounded-full border border-white/80 dark:border-slate-700/80 bg-white/60 dark:bg-slate-900/70 px-3.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 shadow-sm backdrop-blur-md">
           <span className={`h-2 w-2 rounded-full ${palette.dot}`} />
           {stateText}
         </div>

@@ -15,8 +15,8 @@ const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, cod
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-2xl border border-slate-200/80 bg-slate-900 text-slate-100 shadow-sm">
-      <div className="flex items-center justify-between border-b border-white/10 bg-slate-800/80 px-3.5 py-1.5 text-[11px] text-slate-300">
+    <div className="my-3 overflow-hidden rounded-2xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-900 dark:bg-slate-950 text-slate-100 shadow-sm">
+      <div className="flex items-center justify-between border-b border-white/10 bg-slate-800/80 dark:bg-slate-900 px-3.5 py-1.5 text-[11px] text-slate-300">
         <span className="font-mono">{language || 'code'}</span>
         <button
           type="button"
@@ -48,7 +48,7 @@ function renderInline(text: string): React.ReactNode[] {
     const token = match[0];
     if (token.startsWith('**') && token.endsWith('**')) {
       nodes.push(
-        <strong key={key++} className="font-semibold text-slate-900">
+        <strong key={key++} className="font-semibold text-slate-900 dark:text-white">
           {token.slice(2, -2)}
         </strong>,
       );
@@ -56,7 +56,7 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="rounded-md bg-slate-200/70 px-1.5 py-0.5 font-mono text-[0.88em] text-slate-800"
+          className="rounded-md bg-slate-200/70 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[0.88em] text-slate-800 dark:text-sky-200"
         >
           {token.slice(1, -1)}
         </code>,
@@ -70,7 +70,7 @@ function renderInline(text: string): React.ReactNode[] {
             href={lm[2]}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-sky-700 underline decoration-sky-300 underline-offset-2 hover:text-sky-900"
+            className="text-sky-700 dark:text-sky-400 underline decoration-sky-300 dark:decoration-sky-700 underline-offset-2 hover:text-sky-900 dark:hover:text-sky-300"
           >
             {lm[1]}
           </a>,
@@ -111,7 +111,7 @@ export const MarkdownText: React.FC<{ content: string }> = ({ content }) => {
     const flushLists = () => {
       if (listItems.length > 0) {
         blocks.push(
-          <ul key={blockKey++} className="my-2 ml-5 list-disc space-y-1 text-slate-800">
+          <ul key={blockKey++} className="my-2 ml-5 list-disc space-y-1 text-slate-800 dark:text-slate-100">
             {listItems.map((item, idx) => (
               <li key={idx} className="leading-relaxed">
                 {renderInline(item)}
@@ -123,7 +123,7 @@ export const MarkdownText: React.FC<{ content: string }> = ({ content }) => {
       }
       if (orderedItems.length > 0) {
         blocks.push(
-          <ol key={blockKey++} className="my-2 ml-5 list-decimal space-y-1 text-slate-800">
+          <ol key={blockKey++} className="my-2 ml-5 list-decimal space-y-1 text-slate-800 dark:text-slate-100">
             {orderedItems.map((item, idx) => (
               <li key={idx} className="leading-relaxed">
                 {renderInline(item)}
@@ -160,10 +160,10 @@ export const MarkdownText: React.FC<{ content: string }> = ({ content }) => {
         const level = headingMatch[1].length;
         const cls =
           level === 1
-            ? 'mt-4 mb-1.5 text-lg font-semibold text-slate-900'
+            ? 'mt-4 mb-1.5 text-lg font-semibold text-slate-900 dark:text-white'
             : level === 2
-              ? 'mt-3.5 mb-1 text-base font-semibold text-slate-900'
-              : 'mt-3 mb-1 text-sm font-semibold text-slate-900';
+              ? 'mt-3.5 mb-1 text-base font-semibold text-slate-900 dark:text-white'
+              : 'mt-3 mb-1 text-sm font-semibold text-slate-900 dark:text-white';
         blocks.push(
           <p key={blockKey++} className={cls}>
             {renderInline(headingMatch[2])}
@@ -175,7 +175,7 @@ export const MarkdownText: React.FC<{ content: string }> = ({ content }) => {
         blocks.push(
           <blockquote
             key={blockKey++}
-            className="my-2 border-l-2 border-sky-300 pl-3 text-slate-600 italic"
+            className="my-2 border-l-2 border-sky-300 dark:border-sky-600 pl-3 text-slate-600 dark:text-slate-300 italic"
           >
             {renderInline(trimmed.slice(2))}
           </blockquote>,
@@ -183,7 +183,7 @@ export const MarkdownText: React.FC<{ content: string }> = ({ content }) => {
         continue;
       }
       blocks.push(
-        <p key={blockKey++} className="my-1.5 leading-relaxed text-slate-800">
+        <p key={blockKey++} className="my-1.5 leading-relaxed text-slate-800 dark:text-slate-100">
           {renderInline(trimmed)}
         </p>,
       );

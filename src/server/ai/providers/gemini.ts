@@ -28,7 +28,7 @@ const GEMINI_PRICING_PER_1M_USD: Record<string, { input: number; output: number 
   'gemini-2.5-pro': { input: 1.25, output: 10.0 },
 };
 
-const ACTIVE_GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'] as const;
+const ACTIVE_GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'] as const;
 
 function parseRetryAfter(header: string | null): number | null {
   if (!header) return null;
@@ -309,7 +309,7 @@ export class GeminiProvider implements AIProviderAdapter {
     if (!GEMINI_MODEL_PATTERN.test(requestedModel)) {
       throw new ProviderRequestError(`Invalid Gemini model name '${requestedModel}'.`, null, 'config');
     }
-    const timeoutMs = request.timeoutMs ?? 25_000;
+    const timeoutMs = request.timeoutMs ?? 60_000;
     const contents = request.messages.slice(-24).map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: m.content.slice(0, 16_000) }],
@@ -327,6 +327,19 @@ export class GeminiProvider implements AIProviderAdapter {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const isFlashLite = model.includes('flash-lite');
+      const isThinkingV3Plus = /^gemini-(?:3|4|helium)/.test(model);
+      const generationConfig: Record<string, unknown> = {
+        maxOutputTokens: Math.min(4096, request.maxTokens ?? 2048),
+      };
+      if (!isFlashLite) {
+        generationConfig.temperature = request.temperature ?? 0.5;
+      }
+      if (isThinkingV3Plus) {
+        generationConfig.thinkingConfig = {
+          thinkingLevel: isFlashLite ? 'minimal' : 'low',
+        };
+      }
       try {
         const res = await fetch(url, {
           method: 'POST',
@@ -334,10 +347,7 @@ export class GeminiProvider implements AIProviderAdapter {
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: request.systemPrompt }] },
             contents,
-            generationConfig: {
-              temperature: request.temperature ?? 0.5,
-              maxOutputTokens: Math.min(4096, request.maxTokens ?? 2048),
-            },
+            generationConfig,
           }),
           redirect: 'error',
           signal: controller.signal,
@@ -360,7 +370,6 @@ export class GeminiProvider implements AIProviderAdapter {
               404,
               'outage',
             );
-            // If we're at the end of our static list, query /v1beta/models once to auto-pick a live model
             if (i === tryModels.length - 1 && !discoveredTried) {
               discoveredTried = true;
               const discovered = await this.discoverAvailableModel(6000);
@@ -369,6 +378,48 @@ export class GeminiProvider implements AIProviderAdapter {
               }
             }
             continue;
+          }
+
+          // If a model rejects thinkingConfig with HTTP 400, retry the same model once without thinkingConfig
+          if (res.status === 400 && isThinkingV3Plus && /thinking/i.test(detail)) {
+            const retryCtrl = new AbortController();
+            const retryTimer = setTimeout(() => retryCtrl.abort(), timeoutMs);
+            try {
+              const retryRes = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
+                body: JSON.stringify({
+                  systemInstruction: { parts: [{ text: request.systemPrompt }] },
+                  contents,
+                  generationConfig: { maxOutputTokens: Math.min(4096, request.maxTokens ?? 2048) },
+                }),
+                redirect: 'error',
+                signal: retryCtrl.signal,
+              });
+              if (retryRes.ok) {
+                const retryData = (await retryRes.json()) as {
+                  candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+                  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+                };
+                const retryText = retryData.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? '';
+                if (retryText) {
+                  const inTok = Math.max(0, Number(retryData.usageMetadata?.promptTokenCount ?? 0));
+                  const outTok = Math.max(0, Number(retryData.usageMetadata?.candidatesTokenCount ?? 0));
+                  const rates = GEMINI_PRICING_PER_1M_USD[model];
+                  return {
+                    provider: this.id,
+                    model,
+                    rawText: retryText.slice(0, 65_536),
+                    inputTokens: inTok,
+                    outputTokens: outTok,
+                    estimatedCostUsd: rates ? (inTok * rates.input + outTok * rates.output) / 1_000_000 : 0,
+                    latencyMs: Date.now() - start,
+                  };
+                }
+              }
+            } finally {
+              clearTimeout(retryTimer);
+            }
           }
 
           const category = res.status === 401 || res.status === 403 ? 'auth' : res.status === 429 ? 'rate_limit' : 'outage';
@@ -409,7 +460,16 @@ export class GeminiProvider implements AIProviderAdapter {
       } catch (err) {
         if (err instanceof ProviderRequestError) throw err;
         if ((err as Error).name === 'AbortError') {
-          throw new ProviderRequestError(`Gemini timed out after ${timeoutMs}ms.`, null, 'timeout');
+          lastError = new ProviderRequestError(`Gemini timed out after ${timeoutMs}ms.`, null, 'timeout');
+          // If a slower thinking model timed out and we haven't tried flash-lite yet, jump straight to it
+          if (!isFlashLite && i === 0 && tryModels.includes('gemini-3.5-flash-lite')) {
+            const flIdx = tryModels.indexOf('gemini-3.5-flash-lite');
+            if (flIdx > i) {
+              i = flIdx - 1;
+              continue;
+            }
+          }
+          throw lastError;
         }
         throw new ProviderRequestError('Gemini network request failed.', null, 'outage');
       } finally {

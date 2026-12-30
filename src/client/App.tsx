@@ -21,7 +21,8 @@ import {
   ShieldAlert,
   Settings,
   LogOut,
-  X,
+  Moon,
+  Sun,
 } from 'lucide-react';
 import { apiRequest } from './lib/api';
 import { VantaOrb } from './components/VantaOrb';
@@ -87,8 +88,24 @@ export const App: React.FC = () => {
   const [page, setPage] = useState<PageId>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true));
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [darkMode, setDarkMode] = useState(() => {
+    try {
+      return localStorage.getItem('vanta_theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
 
-  // Full workspace state (loaded lazily or alongside chat)
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      localStorage.setItem('vanta_theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // ignore storage failure
+    }
+  }, [darkMode]);
+
+  // Full workspace state
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
 
@@ -155,7 +172,7 @@ export const App: React.FC = () => {
       setMasterKeyIsEphemeral(meta.masterKeyIsEphemeral);
       setConversations(convRes.conversations);
     } catch {
-      // If running on a backend without /chat/meta yet, degrade quietly
+      // Degrade quietly if unavailable
     }
   }, []);
 
@@ -351,37 +368,37 @@ export const App: React.FC = () => {
         <div className="glass-panel w-full max-w-md rounded-3xl p-7 sm:p-9 space-y-6">
           <div className="flex flex-col items-center text-center space-y-2">
             <VantaOrb state="operational" size="sm" />
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">VANTA</h1>
-            <p className="text-xs text-slate-500">
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">VANTA</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               {needsSetup ? 'Create your owner account to get started.' : 'Sign in to continue.'}
             </p>
           </div>
           <form onSubmit={handleAuthSubmit} className="space-y-3.5 text-xs">
             {needsSetup && (
               <label className="block space-y-1">
-                <span className="font-medium text-slate-700">Name</span>
+                <span className="font-medium text-slate-700 dark:text-slate-300">Name</span>
                 <input
                   required
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="Your name"
-                  className="w-full rounded-xl border border-slate-200 bg-white/85 px-3.5 py-2.5 text-sm"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white/85 dark:bg-slate-800 px-3.5 py-2.5 text-sm"
                 />
               </label>
             )}
             <label className="block space-y-1">
-              <span className="font-medium text-slate-700">Email</span>
+              <span className="font-medium text-slate-700 dark:text-slate-300">Email</span>
               <input
                 required
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                className="w-full rounded-xl border border-slate-200 bg-white/85 px-3.5 py-2.5 text-sm"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white/85 dark:bg-slate-800 px-3.5 py-2.5 text-sm"
               />
             </label>
             <label className="block space-y-1">
-              <span className="font-medium text-slate-700">Password</span>
+              <span className="font-medium text-slate-700 dark:text-slate-300">Password</span>
               <input
                 required
                 type="password"
@@ -389,11 +406,11 @@ export const App: React.FC = () => {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={needsSetup ? 'At least 10 characters' : 'Password'}
-                className="w-full rounded-xl border border-slate-200 bg-white/85 px-3.5 py-2.5 text-sm"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white/85 dark:bg-slate-800 px-3.5 py-2.5 text-sm"
               />
             </label>
             {needsSetup && (
-              <label className="flex items-start gap-2 rounded-xl border border-slate-200/80 bg-white/60 p-3 text-[11px] text-slate-600">
+              <label className="flex items-start gap-2 rounded-xl border border-slate-200/80 dark:border-slate-700 bg-white/60 dark:bg-slate-800/60 p-3 text-[11px] text-slate-600 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={isAdultAuthorizer}
@@ -410,7 +427,7 @@ export const App: React.FC = () => {
             )}
             <button
               type="submit"
-              className="w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition-colors"
+              className="w-full rounded-xl bg-slate-900 dark:bg-sky-500 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 dark:hover:bg-sky-400 transition-colors"
             >
               {needsSetup ? 'Get Started' : 'Sign In'}
             </button>
@@ -428,14 +445,14 @@ export const App: React.FC = () => {
       {/* Mobile backdrop */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-30 bg-slate-900/20 backdrop-blur-[2px] lg:hidden"
+          className="fixed inset-0 z-30 bg-slate-900/25 dark:bg-black/50 backdrop-blur-[2px] lg:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
 
       {/* Clean ChatGPT-style Left Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-72 shrink-0 flex-col border-r border-slate-200/70 bg-white/80 backdrop-blur-xl transition-transform duration-200 lg:static ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-72 shrink-0 flex-col border-r border-slate-200/70 dark:border-slate-800 bg-white/82 dark:bg-slate-950/88 backdrop-blur-xl transition-transform duration-200 lg:static ${
           sidebarOpen ? 'translate-x-0 lg:flex' : '-translate-x-full lg:hidden'
         }`}
       >
@@ -447,13 +464,13 @@ export const App: React.FC = () => {
             className="flex items-center gap-2.5 rounded-xl px-1 py-0.5 hover:opacity-80 transition-opacity"
           >
             <img src="/vanta-logo.png" alt="VANTA" className="h-7 w-7 rounded-full object-cover shadow-sm" />
-            <span className="text-sm font-bold tracking-[0.14em] text-slate-900">VANTA</span>
+            <span className="text-sm font-bold tracking-[0.14em] text-slate-900 dark:text-white">VANTA</span>
           </button>
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
             aria-label="Hide sidebar"
-            className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+            className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
           >
             <PanelLeftClose className="h-4 w-4" />
           </button>
@@ -464,7 +481,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={startNewChat}
-            className="flex w-full items-center gap-2.5 rounded-2xl bg-slate-900 px-3.5 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-slate-800 transition-colors"
+            className="flex w-full items-center gap-2.5 rounded-2xl bg-slate-900 dark:bg-sky-500 px-3.5 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-slate-800 dark:hover:bg-sky-400 transition-colors"
           >
             <MessageSquarePlus className="h-4 w-4" />
             <span>New chat</span>
@@ -483,7 +500,7 @@ export const App: React.FC = () => {
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search chats…"
-                    className="w-full rounded-xl border border-slate-200/80 bg-white/75 py-2 pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 outline-none focus:border-sky-300"
+                    className="w-full rounded-xl border border-slate-200/80 dark:border-slate-700 bg-white/75 dark:bg-slate-900 py-2 pl-8 pr-3 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-sky-400"
                   />
                 </div>
               )}
@@ -505,8 +522,8 @@ export const App: React.FC = () => {
                         onClick={() => void openConversation(c.id)}
                         className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors ${
                           active
-                            ? 'bg-sky-100/80 font-medium text-sky-950'
-                            : 'text-slate-700 hover:bg-slate-100/80'
+                            ? 'bg-sky-100/80 dark:bg-sky-900/50 font-medium text-sky-950 dark:text-sky-200'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/80'
                         }`}
                       >
                         <span className="flex min-w-0 items-center gap-2">
@@ -517,7 +534,7 @@ export const App: React.FC = () => {
                           type="button"
                           aria-label="Delete chat"
                           onClick={(e) => void deleteConversation(c.id, e)}
-                          className="shrink-0 rounded-md p-1 text-slate-400 opacity-0 hover:bg-rose-100 hover:text-rose-600 group-hover:opacity-100 transition-all"
+                          className="shrink-0 rounded-md p-1 text-slate-400 opacity-0 hover:bg-rose-100 dark:hover:bg-rose-950 hover:text-rose-600 dark:hover:text-rose-400 group-hover:opacity-100 transition-all"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -535,7 +552,7 @@ export const App: React.FC = () => {
                   setToolsExpanded(false);
                   setPage('chat');
                 }}
-                className="mb-2 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-sky-700 hover:bg-sky-50 transition-colors"
+                className="mb-2 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-slate-800 transition-colors"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Back to Chat
@@ -555,7 +572,9 @@ export const App: React.FC = () => {
                       if (window.innerWidth < 1024) setSidebarOpen(false);
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
-                      active ? 'bg-sky-600 text-white' : 'text-slate-700 hover:bg-slate-100/80'
+                      active
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/80'
                     }`}
                   >
                     <span className="flex items-center gap-2.5">
@@ -579,14 +598,14 @@ export const App: React.FC = () => {
         </div>
 
         {/* Minimal Footer: AI Key + Tools Toggle */}
-        <div className="border-t border-slate-200/70 p-3 space-y-1.5">
+        <div className="border-t border-slate-200/70 dark:border-slate-800 p-3 space-y-1.5">
           <button
             type="button"
             onClick={() => setApiKeyModalOpen(true)}
             className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
               hasLiveAi
-                ? 'bg-emerald-50/90 text-emerald-800 hover:bg-emerald-100/80'
-                : 'bg-sky-50 text-sky-800 hover:bg-sky-100'
+                ? 'bg-emerald-50/90 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/60'
+                : 'bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60'
             }`}
           >
             <span className="inline-flex items-center gap-2">
@@ -599,7 +618,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setToolsExpanded((v) => !v)}
-            className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+            className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
           >
             <span className="inline-flex items-center gap-2">
               <LayoutGrid className="h-3.5 w-3.5" />
@@ -611,7 +630,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => void handleLogout()}
-              className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-700 transition-colors"
+              className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-xs text-slate-500 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:hover:text-rose-300 transition-colors"
             >
               <LogOut className="h-3.5 w-3.5" />
               Sign out
@@ -623,14 +642,14 @@ export const App: React.FC = () => {
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Ultra-minimal ChatGPT-style Top Bar */}
-        <header className="relative z-20 flex h-14 shrink-0 items-center justify-between border-b border-slate-200/50 bg-white/55 px-3 sm:px-5 backdrop-blur-md">
+        <header className="relative z-20 flex h-14 shrink-0 items-center justify-between border-b border-slate-200/50 dark:border-slate-800/80 bg-white/55 dark:bg-slate-950/60 px-3 sm:px-5 backdrop-blur-md">
           <div className="flex items-center gap-2">
             {!sidebarOpen && (
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
                 aria-label="Open sidebar"
-                className="rounded-xl p-2 text-slate-600 hover:bg-white/80 hover:text-slate-900 transition-colors"
+                className="rounded-xl p-2 text-slate-600 dark:text-slate-300 hover:bg-white/80 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
               >
                 <PanelLeft className="h-4 w-4" />
               </button>
@@ -641,11 +660,11 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setModelMenuOpen((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-2xl px-3 py-1.5 text-sm font-semibold text-slate-800 hover:bg-white/80 transition-colors"
+                  className="inline-flex items-center gap-1.5 rounded-2xl px-3 py-1.5 text-sm font-semibold text-slate-800 dark:text-white hover:bg-white/80 dark:hover:bg-slate-800 transition-colors"
                 >
                   <span>{activeAssistant.name}</span>
                   {hasLiveAi && activeProviderObj && (
-                    <span className="hidden sm:inline text-xs font-normal text-slate-500">
+                    <span className="hidden sm:inline text-xs font-normal text-slate-500 dark:text-slate-400">
                       · {selectedModel || activeProviderObj.availableModels[0] || ''}
                     </span>
                   )}
@@ -655,7 +674,7 @@ export const App: React.FC = () => {
                 {modelMenuOpen && (
                   <>
                     <div className="fixed inset-0 z-10" onClick={() => setModelMenuOpen(false)} />
-                    <div className="absolute left-0 top-full z-20 mt-1.5 w-72 rounded-2xl border border-white/90 bg-white/95 p-2 shadow-xl shadow-slate-900/10 backdrop-blur-xl">
+                    <div className="absolute left-0 top-full z-20 mt-1.5 w-72 rounded-2xl border border-white/90 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 p-2 shadow-xl shadow-slate-900/10 backdrop-blur-xl">
                       <p className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                         Assistant
                       </p>
@@ -670,8 +689,8 @@ export const App: React.FC = () => {
                             }}
                             className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs ${
                               a.id === activeAssistantId
-                                ? 'bg-sky-50 font-semibold text-sky-800'
-                                : 'text-slate-700 hover:bg-slate-100'
+                                ? 'bg-sky-50 dark:bg-sky-900/50 font-semibold text-sky-800 dark:text-sky-300'
+                                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                             }`}
                           >
                             <span>{a.name}</span>
@@ -682,7 +701,7 @@ export const App: React.FC = () => {
 
                       {hasLiveAi && (
                         <>
-                          <div className="my-1.5 border-t border-slate-100" />
+                          <div className="my-1.5 border-t border-slate-100 dark:border-slate-800" />
                           <p className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                             Model
                           </p>
@@ -703,12 +722,12 @@ export const App: React.FC = () => {
                                     }}
                                     className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs ${
                                       isSel
-                                        ? 'bg-slate-900 font-medium text-white'
-                                        : 'text-slate-700 hover:bg-slate-100'
+                                        ? 'bg-slate-900 dark:bg-sky-500 font-medium text-white'
+                                        : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                                     }`}
                                   >
                                     <span className="truncate font-mono">{m}</span>
-                                    <span className={`text-[10px] ${isSel ? 'text-slate-300' : 'text-slate-400'}`}>
+                                    <span className={`text-[10px] ${isSel ? 'text-white/80' : 'text-slate-400'}`}>
                                       {p.label.split(' ')[0]}
                                     </span>
                                   </button>
@@ -730,12 +749,12 @@ export const App: React.FC = () => {
                     setPage('chat');
                     setToolsExpanded(false);
                   }}
-                  className="inline-flex items-center gap-1 rounded-xl px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50"
+                  className="inline-flex items-center gap-1 rounded-xl px-2 py-1 text-xs font-medium text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-slate-800"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   Chat
                 </button>
-                <span className="text-sm font-semibold text-slate-800 capitalize">{page}</span>
+                <span className="text-sm font-semibold text-slate-800 dark:text-white capitalize">{page}</span>
               </div>
             )}
           </div>
@@ -743,11 +762,21 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={darkMode ? 'Light mode' : 'Dark mode'}
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-slate-200/70 dark:border-slate-700 bg-white/80 dark:bg-slate-900 text-slate-600 dark:text-amber-300 shadow-sm hover:bg-white dark:hover:bg-slate-800 transition-colors"
+            >
+              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setApiKeyModalOpen(true)}
               className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold shadow-sm transition-colors ${
                 hasLiveAi
-                  ? 'border border-emerald-200 bg-white/85 text-emerald-700 hover:bg-emerald-50'
-                  : 'bg-slate-900 text-white hover:bg-slate-800'
+                  ? 'border border-emerald-200 dark:border-emerald-800 bg-white/85 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-900/60'
+                  : 'bg-slate-900 dark:bg-sky-500 text-white hover:bg-slate-800 dark:hover:bg-sky-400'
               }`}
             >
               <KeyRound className="h-3.5 w-3.5" />
@@ -775,7 +804,7 @@ export const App: React.FC = () => {
             />
           </main>
         ) : (
-          <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+          <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 pb-24">
             <div className="mx-auto max-w-6xl">
               {page === 'command' && (
                 <CommandPage
@@ -800,7 +829,7 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* Floating Chat Bubble when browsing Workspace Tools */}
+      {/* Elevated Floating Chat Bubble when browsing Workspace Tools */}
       {page !== 'chat' && (
         <button
           type="button"
@@ -809,7 +838,7 @@ export const App: React.FC = () => {
             setToolsExpanded(false);
           }}
           aria-label="Open VANTA Chat"
-          className="fixed bottom-5 right-5 z-40 flex h-13 w-13 items-center justify-center rounded-full bg-slate-900 text-white shadow-xl shadow-slate-900/20 ring-2 ring-white/80 hover:bg-slate-800 hover:scale-105 active:scale-95 transition-all"
+          className="fixed bottom-10 right-5 sm:bottom-12 sm:right-7 z-40 flex h-13 w-13 items-center justify-center rounded-full bg-slate-900 dark:bg-sky-500 text-white shadow-xl shadow-slate-900/25 ring-2 ring-white/80 dark:ring-slate-900 hover:bg-slate-800 dark:hover:bg-sky-400 hover:scale-105 active:scale-95 transition-all"
         >
           <MessageSquare className="h-5 w-5" />
         </button>

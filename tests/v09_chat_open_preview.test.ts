@@ -263,4 +263,41 @@ describe('VANTA ChatGPT-Style Chat API & Open-Preview Mode', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('auto-falls back from a timed-out thinking model to gemini-3.5-flash-lite with minimal thinkingLevel', async () => {
+    const origFetch = globalThis.fetch;
+    const { GeminiProvider } = await import('../src/server/ai/providers/gemini.js');
+    try {
+      const seenConfigs: Array<{ url: string; thinkingLevel?: string }> = [];
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const body = JSON.parse(String(init?.body ?? '{}')) as { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } };
+        seenConfigs.push({ url: u, thinkingLevel: body.generationConfig?.thinkingConfig?.thinkingLevel });
+        if (u.includes('gemini-4-hydrogen')) {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          throw err;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Fast reply from Flash-Lite!' }] } }],
+            usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 6 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const gemini = new GeminiProvider('test-gemini-timeout-fallback-key', 'gemini-4-hydrogen');
+      const res = await gemini.generateChat({
+        systemPrompt: 'Be concise.',
+        messages: [{ role: 'user', content: 'Hi' }],
+      });
+      assert.equal(res.model, 'gemini-3.5-flash-lite');
+      assert.equal(res.rawText, 'Fast reply from Flash-Lite!');
+      assert.equal(seenConfigs[0]?.thinkingLevel, 'low');
+      assert.equal(seenConfigs[1]?.thinkingLevel, 'minimal');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
