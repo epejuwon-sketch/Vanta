@@ -1,5 +1,15 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import {
+  MessageSquarePlus,
+  MessageSquare,
+  PanelLeft,
+  PanelLeftClose,
+  ChevronDown,
+  KeyRound,
+  Trash2,
+  Search,
+  LayoutGrid,
+  ArrowLeft,
   Sparkles,
   LayoutDashboard,
   Bot,
@@ -11,11 +21,12 @@ import {
   ShieldAlert,
   Settings,
   LogOut,
-  Menu,
   X,
 } from 'lucide-react';
 import { apiRequest } from './lib/api';
 import { VantaOrb } from './components/VantaOrb';
+import { ApiKeyModal, type ProviderKeyMeta } from './components/ApiKeyModal';
+import { ChatPage, type ChatAssistantOption, type ChatMessageItem } from './pages/ChatPage';
 import { CommandPage } from './pages/CommandPage';
 import { OverviewPage, type OverviewPayload } from './pages/OverviewPage';
 import { AgentsPage } from './pages/AgentsPage';
@@ -26,9 +37,10 @@ import { MemoryPage } from './pages/MemoryPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
 import { ControlPage } from './pages/ControlPage';
 import { SettingsPage } from './pages/SettingsPage';
-import type { PublicUser, TaskRecord } from '../shared/types';
+import type { AIProviderId, AIProviderStatus, PublicUser, TaskRecord } from '../shared/types';
 
 type PageId =
+  | 'chat'
   | 'command'
   | 'overview'
   | 'agents'
@@ -40,17 +52,31 @@ type PageId =
   | 'control'
   | 'settings';
 
-const NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'command', label: 'Command', icon: Sparkles },
+interface ChatConversationSummary {
+  id: string;
+  title: string;
+  assistantId: string;
+  providerId: string | null;
+  model: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+const TOOL_NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'agents', label: 'Agents', icon: Bot },
+  { id: 'caravan', label: 'CARAVAN', icon: Briefcase },
   { id: 'activity', label: 'Activity', icon: Activity },
   { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
-  { id: 'caravan', label: 'CARAVAN', icon: Briefcase },
   { id: 'memory', label: 'Memory', icon: Database },
   { id: 'integrations', label: 'Integrations', icon: Plug },
   { id: 'control', label: 'Control', icon: ShieldAlert },
+  { id: 'command', label: 'Task Planner', icon: Sparkles },
   { id: 'settings', label: 'Settings', icon: Settings },
+];
+
+const DEFAULT_ASSISTANTS: ChatAssistantOption[] = [
+  { id: 'vanta', name: 'VANTA', badge: 'General AI' },
 ];
 
 export const App: React.FC = () => {
@@ -58,13 +84,38 @@ export const App: React.FC = () => {
   const [needsSetup, setNeedsSetup] = useState(false);
   const [authBypassed, setAuthBypassed] = useState(false);
   const [user, setUser] = useState<PublicUser | null>(null);
-  const [page, setPage] = useState<PageId>('command');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [overview, setOverview] = useState<OverviewPayload | null>(null);
-  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [page, setPage] = useState<PageId>('chat');
+  const [sidebarOpen, setSidebarOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true));
   const [reduceMotion, setReduceMotion] = useState(false);
 
-  // Auth form
+  // Full workspace state (loaded lazily or alongside chat)
+  const [overview, setOverview] = useState<OverviewPayload | null>(null);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+
+  // ChatGPT-style chat state
+  const [providers, setProviders] = useState<AIProviderStatus[]>([]);
+  const [providerKeyMeta, setProviderKeyMeta] = useState<ProviderKeyMeta[]>([]);
+  const [masterKeyIsEphemeral, setMasterKeyIsEphemeral] = useState(false);
+  const [assistants, setAssistants] = useState<ChatAssistantOption[]>(DEFAULT_ASSISTANTS);
+  const [activeAssistantId, setActiveAssistantId] = useState('vanta');
+  const [selectedProvider, setSelectedProvider] = useState<AIProviderId | null>(null);
+  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  const [killSwitchActive, setKillSwitchActive] = useState(false);
+
+  const [conversations, setConversations] = useState<ChatConversationSummary[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Menus & Modals
+  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [toolsExpanded, setToolsExpanded] = useState(false);
+
+  // Auth form (only shown if server requires sign-in)
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -79,8 +130,32 @@ export const App: React.FC = () => {
       ]);
       setOverview(ov);
       setTasks(t.tasks);
+      setKillSwitchActive(ov.killSwitch.active);
     } catch {
-      // Handled gracefully if session expired
+      // Ignored gracefully
+    }
+  }, []);
+
+  const loadChatMeta = useCallback(async () => {
+    try {
+      const [meta, convRes] = await Promise.all([
+        apiRequest<{
+          providers: AIProviderStatus[];
+          providerKeyMeta: ProviderKeyMeta[];
+          assistants: ChatAssistantOption[];
+          killSwitchActive: boolean;
+          masterKeyIsEphemeral: boolean;
+        }>('/chat/meta'),
+        apiRequest<{ conversations: ChatConversationSummary[] }>('/chat/conversations'),
+      ]);
+      setProviders(meta.providers);
+      setProviderKeyMeta(meta.providerKeyMeta);
+      setAssistants(meta.assistants.length ? meta.assistants : DEFAULT_ASSISTANTS);
+      setKillSwitchActive(meta.killSwitchActive);
+      setMasterKeyIsEphemeral(meta.masterKeyIsEphemeral);
+      setConversations(convRes.conversations);
+    } catch {
+      // If running on a backend without /chat/meta yet, degrade quietly
     }
   }, []);
 
@@ -96,16 +171,16 @@ export const App: React.FC = () => {
         setNeedsSetup(res.needsInitialSetup);
         setAuthBypassed(Boolean(res.authBypassed));
         setUser(res.user);
-        if (res.user) await loadWorkspace();
+        if (res.user) {
+          await Promise.all([loadChatMeta(), loadWorkspace()]);
+        }
       } catch {
-        setAuthError(
-          'Backend API is not connected yet. Host the Node.js server (src/server/index.ts) and route /api/v1/* to sign in.',
-        );
+        setAuthError('Unable to reach the VANTA backend right now. Please refresh in a moment.');
       } finally {
         setAuthLoading(false);
       }
     })();
-  }, [loadWorkspace]);
+  }, [loadChatMeta, loadWorkspace]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -120,7 +195,7 @@ export const App: React.FC = () => {
       setUser(res.user);
       setNeedsSetup(false);
       setPassword('');
-      await loadWorkspace();
+      await Promise.all([loadChatMeta(), loadWorkspace()]);
     } catch (err) {
       setAuthError((err as Error).message);
     }
@@ -131,12 +206,141 @@ export const App: React.FC = () => {
     setUser(null);
     setOverview(null);
     setTasks([]);
+    setConversations([]);
+    setMessages([]);
+    setActiveConvId(null);
   };
+
+  const openConversation = async (id: string) => {
+    setPage('chat');
+    setToolsExpanded(false);
+    setActiveConvId(id);
+    setChatError(null);
+    setLoadingMessages(true);
+    if (window.innerWidth < 1024) setSidebarOpen(false);
+    try {
+      const res = await apiRequest<{ conversation: ChatConversationSummary; messages: ChatMessageItem[] }>(
+        `/chat/conversations/${id}`,
+      );
+      setMessages(res.messages);
+      setActiveAssistantId(res.conversation.assistantId || 'vanta');
+    } catch (err) {
+      setChatError((err as Error).message);
+    } finally {
+      setLoadingMessages(false);
+    }
+  };
+
+  const startNewChat = () => {
+    setPage('chat');
+    setToolsExpanded(false);
+    setActiveConvId(null);
+    setMessages([]);
+    setChatError(null);
+    if (window.innerWidth < 1024) setSidebarOpen(false);
+  };
+
+  const deleteConversation = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await apiRequest(`/chat/conversations/${id}`, { method: 'DELETE' });
+      setConversations((prev) => prev.filter((c) => c.id !== id));
+      if (activeConvId === id) {
+        setActiveConvId(null);
+        setMessages([]);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const sendMessage = async (text: string) => {
+    setSending(true);
+    setChatError(null);
+    const optimisticUserMsg: ChatMessageItem = {
+      id: `tmp-${Date.now()}`,
+      conversationId: activeConvId ?? 'pending',
+      role: 'user',
+      content: text,
+      assistantId: activeAssistantId,
+      providerId: null,
+      model: null,
+      latencyMs: null,
+      needsApiKey: false,
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, optimisticUserMsg]);
+
+    try {
+      let convId = activeConvId;
+      if (!convId) {
+        const created = await apiRequest<{ conversation: ChatConversationSummary }>('/chat/conversations', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: 'New chat',
+            assistantId: activeAssistantId,
+            providerId: selectedProvider,
+            model: selectedModel,
+          }),
+        });
+        convId = created.conversation.id;
+        setActiveConvId(convId);
+        setConversations((prev) => [created.conversation, ...prev]);
+      }
+
+      const res = await apiRequest<{
+        conversationTitle: string;
+        userMessage: ChatMessageItem;
+        assistantMessage: ChatMessageItem;
+        needsApiKey: boolean;
+      }>(`/chat/conversations/${convId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content: text,
+          assistantId: activeAssistantId,
+          providerId: selectedProvider ?? undefined,
+          model: selectedModel ?? undefined,
+        }),
+      });
+
+      setMessages((prev) => [
+        ...prev.filter((m) => m.id !== optimisticUserMsg.id),
+        res.userMessage,
+        res.assistantMessage,
+      ]);
+      setConversations((prev) =>
+        prev
+          .map((c) =>
+            c.id === convId ? { ...c, title: res.conversationTitle, updatedAt: new Date().toISOString() } : c,
+          )
+          .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')),
+      );
+    } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
+      setChatError((err as Error).message);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const liveProviders = useMemo(
+    () => providers.filter((p) => p.id !== 'local_rule_planner' && p.configured),
+    [providers],
+  );
+  const hasLiveAi = liveProviders.length > 0;
+  const activeProviderObj =
+    (selectedProvider ? providers.find((p) => p.id === selectedProvider) : null) ?? liveProviders[0] ?? null;
+  const activeAssistant = assistants.find((a) => a.id === activeAssistantId) ?? { id: 'vanta', name: 'VANTA', badge: 'General AI' };
+  const filteredConversations = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return conversations;
+    return conversations.filter((c) => c.title.toLowerCase().includes(q));
+  }, [conversations, searchQuery]);
 
   if (authLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
-        <VantaOrb state="operational" label="Initialising VANTA…" />
+        <VantaOrb state="operational" label="Opening VANTA…" />
       </div>
     );
   }
@@ -149,16 +353,13 @@ export const App: React.FC = () => {
             <VantaOrb state="operational" size="sm" />
             <h1 className="text-2xl font-semibold tracking-tight text-slate-900">VANTA</h1>
             <p className="text-xs text-slate-500">
-              {needsSetup
-                ? 'Initialise the owner account for this VANTA operating system.'
-                : 'Sign in to access CARAVAN operations.'}
+              {needsSetup ? 'Create your owner account to get started.' : 'Sign in to continue.'}
             </p>
           </div>
-
           <form onSubmit={handleAuthSubmit} className="space-y-3.5 text-xs">
             {needsSetup && (
               <label className="block space-y-1">
-                <span className="font-medium text-slate-700">Display Name</span>
+                <span className="font-medium text-slate-700">Name</span>
                 <input
                   required
                   value={displayName}
@@ -175,7 +376,7 @@ export const App: React.FC = () => {
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="owner@caravan.example"
+                placeholder="you@example.com"
                 className="w-full rounded-xl border border-slate-200 bg-white/85 px-3.5 py-2.5 text-sm"
               />
             </label>
@@ -191,7 +392,6 @@ export const App: React.FC = () => {
                 className="w-full rounded-xl border border-slate-200 bg-white/85 px-3.5 py-2.5 text-sm"
               />
             </label>
-
             {needsSetup && (
               <label className="flex items-start gap-2 rounded-xl border border-slate-200/80 bg-white/60 p-3 text-[11px] text-slate-600">
                 <input
@@ -200,24 +400,19 @@ export const App: React.FC = () => {
                   onChange={(e) => setIsAdultAuthorizer(e.target.checked)}
                   className="mt-0.5"
                 />
-                <span>
-                  I confirm this account belongs to an authorised adult account holder permitted to approve legal,
-                  financial, payment, and contractual actions where required.
-                </span>
+                <span>Authorised adult account holder (optional for legal/financial approvals).</span>
               </label>
             )}
-
             {authError && (
               <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">
                 {authError}
               </div>
             )}
-
             <button
               type="submit"
-              className="w-full rounded-xl bg-sky-600 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-sky-700 transition-colors"
+              className="w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition-colors"
             >
-              {needsSetup ? 'Create Owner Account' : 'Sign In'}
+              {needsSetup ? 'Get Started' : 'Sign In'}
             </button>
           </form>
         </div>
@@ -226,36 +421,141 @@ export const App: React.FC = () => {
   }
 
   const canManage = user.role === 'owner' || user.role === 'adult_authorizer' || user.isAdultAuthorizer;
-  const killActive = overview?.killSwitch.active ?? false;
   const pendingApprovals = overview?.metrics.pendingApprovals ?? 0;
 
   return (
-    <div className={`min-h-screen flex ${reduceMotion ? 'reduce-motion' : ''}`}>
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex w-64 flex-col p-4 sticky top-0 h-screen">
-        <div className="glass-panel flex-1 rounded-3xl p-4 flex flex-col justify-between">
-          <div className="space-y-6">
-            <div className="flex items-center gap-3 px-2 pt-1">
-              <VantaOrb state={killActive ? 'stopped' : pendingApprovals > 0 ? 'approval' : 'operational'} size="sm" />
-              <div>
-                <p className="text-sm font-bold tracking-[0.16em] text-slate-900">VANTA</p>
-                <p className="text-[11px] text-slate-500">CARAVAN OS</p>
-              </div>
-            </div>
+    <div className={`flex h-screen overflow-hidden ${reduceMotion ? 'reduce-motion' : ''}`}>
+      {/* Mobile backdrop */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-900/20 backdrop-blur-[2px] lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
 
-            <nav className="space-y-1" aria-label="Main navigation">
-              {NAV_ITEMS.map((item) => {
+      {/* Clean ChatGPT-style Left Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex w-72 shrink-0 flex-col border-r border-slate-200/70 bg-white/80 backdrop-blur-xl transition-transform duration-200 lg:static ${
+          sidebarOpen ? 'translate-x-0 lg:flex' : '-translate-x-full lg:hidden'
+        }`}
+      >
+        {/* Brand + Collapse */}
+        <div className="flex items-center justify-between px-4 pt-4 pb-3">
+          <button
+            type="button"
+            onClick={startNewChat}
+            className="flex items-center gap-2.5 rounded-xl px-1 py-0.5 hover:opacity-80 transition-opacity"
+          >
+            <img src="/vanta-logo.png" alt="VANTA" className="h-7 w-7 rounded-full object-cover shadow-sm" />
+            <span className="text-sm font-bold tracking-[0.14em] text-slate-900">VANTA</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Hide sidebar"
+            className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* New Chat Button */}
+        <div className="px-3 pb-2">
+          <button
+            type="button"
+            onClick={startNewChat}
+            className="flex w-full items-center gap-2.5 rounded-2xl bg-slate-900 px-3.5 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-slate-800 transition-colors"
+          >
+            <MessageSquarePlus className="h-4 w-4" />
+            <span>New chat</span>
+          </button>
+        </div>
+
+        {/* Search & Conversations OR Tools List */}
+        <div className="flex-1 overflow-y-auto px-3 py-2 space-y-2">
+          {!toolsExpanded ? (
+            <>
+              {conversations.length > 3 && (
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search chats…"
+                    className="w-full rounded-xl border border-slate-200/80 bg-white/75 py-2 pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 outline-none focus:border-sky-300"
+                  />
+                </div>
+              )}
+
+              {filteredConversations.length === 0 ? (
+                <p className="px-2 pt-3 text-[11.5px] text-slate-400">
+                  {conversations.length === 0 ? 'Your conversations will appear here.' : 'No matching chats.'}
+                </p>
+              ) : (
+                <div className="space-y-0.5">
+                  <p className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Chats
+                  </p>
+                  {filteredConversations.map((c) => {
+                    const active = page === 'chat' && activeConvId === c.id;
+                    return (
+                      <div
+                        key={c.id}
+                        onClick={() => void openConversation(c.id)}
+                        className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors ${
+                          active
+                            ? 'bg-sky-100/80 font-medium text-sky-950'
+                            : 'text-slate-700 hover:bg-slate-100/80'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <MessageSquare className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          <span className="truncate">{c.title}</span>
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Delete chat"
+                          onClick={(e) => void deleteConversation(c.id, e)}
+                          className="shrink-0 rounded-md p-1 text-slate-400 opacity-0 hover:bg-rose-100 hover:text-rose-600 group-hover:opacity-100 transition-all"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsExpanded(false);
+                  setPage('chat');
+                }}
+                className="mb-2 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-sky-700 hover:bg-sky-50 transition-colors"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back to Chat
+              </button>
+              <p className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                CARAVAN Workspace Tools
+              </p>
+              {TOOL_NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = page === item.id;
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setPage(item.id)}
-                    className={`w-full flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium transition-all ${
-                      active
-                        ? 'bg-sky-600 text-white shadow-sm shadow-sky-600/20'
-                        : 'text-slate-600 hover:bg-white/70 hover:text-slate-900'
+                    onClick={() => {
+                      setPage(item.id);
+                      if (window.innerWidth < 1024) setSidebarOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
+                      active ? 'bg-sky-600 text-white' : 'text-slate-700 hover:bg-slate-100/80'
                     }`}
                   >
                     <span className="flex items-center gap-2.5">
@@ -274,111 +574,249 @@ export const App: React.FC = () => {
                   </button>
                 );
               })}
-            </nav>
-          </div>
-
-          <div className="space-y-2 border-t border-slate-200/60 pt-3 px-2">
-            <div className="text-xs">
-              <p className="font-semibold text-slate-800 truncate">{user.displayName}</p>
-              <p className="text-[11px] text-slate-500 font-mono-tech">
-                {authBypassed ? 'preview (no-auth)' : user.role}
-              </p>
             </div>
-            {!authBypassed && (
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                className="w-full flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs text-slate-600 hover:bg-rose-50 hover:text-rose-700 transition-colors"
-              >
-                <LogOut className="h-3.5 w-3.5" /> Sign Out
-              </button>
-            )}
-          </div>
+          )}
+        </div>
+
+        {/* Minimal Footer: AI Key + Tools Toggle */}
+        <div className="border-t border-slate-200/70 p-3 space-y-1.5">
+          <button
+            type="button"
+            onClick={() => setApiKeyModalOpen(true)}
+            className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+              hasLiveAi
+                ? 'bg-emerald-50/90 text-emerald-800 hover:bg-emerald-100/80'
+                : 'bg-sky-50 text-sky-800 hover:bg-sky-100'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <span className={`h-2 w-2 rounded-full ${hasLiveAi ? 'bg-emerald-500' : 'bg-sky-500'}`} />
+              {hasLiveAi ? `${activeProviderObj?.label ?? 'AI'} connected` : 'Add AI Key'}
+            </span>
+            <KeyRound className="h-3.5 w-3.5 opacity-75" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setToolsExpanded((v) => !v)}
+            className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+          >
+            <span className="inline-flex items-center gap-2">
+              <LayoutGrid className="h-3.5 w-3.5" />
+              {toolsExpanded ? 'Show Chats' : 'Workspace Tools'}
+            </span>
+          </button>
+
+          {!authBypassed && (
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-700 transition-colors"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign out
+            </button>
+          )}
         </div>
       </aside>
 
-      {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Mobile Header */}
-        <header className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 py-3 glass-panel border-x-0 border-t-0">
-          <div className="flex items-center gap-2.5">
-            <VantaOrb state={killActive ? 'stopped' : pendingApprovals > 0 ? 'approval' : 'operational'} size="sm" />
-            <span className="text-sm font-bold tracking-[0.14em] text-slate-900">VANTA</span>
-          </div>
-          <button
-            type="button"
-            aria-label="Toggle navigation menu"
-            onClick={() => setMobileNavOpen((v) => !v)}
-            className="rounded-xl border border-slate-200 bg-white/80 p-2 text-slate-700"
-          >
-            {mobileNavOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
-          </button>
-        </header>
-
-        {mobileNavOpen && (
-          <nav className="lg:hidden px-4 py-3 glass-panel border-x-0 space-y-1 z-20" aria-label="Mobile navigation">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setPage(item.id);
-                    setMobileNavOpen(false);
-                  }}
-                  className={`w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium ${
-                    page === item.id ? 'bg-sky-600 text-white' : 'text-slate-700'
-                  }`}
-                >
-                  <Icon className="h-4 w-4" />
-                  {item.label}
-                </button>
-              );
-            })}
-            {!authBypassed && (
+      {/* Main Column */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Ultra-minimal ChatGPT-style Top Bar */}
+        <header className="relative z-20 flex h-14 shrink-0 items-center justify-between border-b border-slate-200/50 bg-white/55 px-3 sm:px-5 backdrop-blur-md">
+          <div className="flex items-center gap-2">
+            {!sidebarOpen && (
               <button
                 type="button"
-                onClick={() => void handleLogout()}
-                className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium text-rose-700"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open sidebar"
+                className="rounded-xl p-2 text-slate-600 hover:bg-white/80 hover:text-slate-900 transition-colors"
               >
-                <LogOut className="h-4 w-4" /> Sign Out
+                <PanelLeft className="h-4 w-4" />
               </button>
             )}
-          </nav>
-        )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
-          {authBypassed && (
-            <div
-              role="status"
-              className="mb-5 rounded-2xl border border-amber-200/80 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-900"
+            {page === 'chat' ? (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setModelMenuOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-2xl px-3 py-1.5 text-sm font-semibold text-slate-800 hover:bg-white/80 transition-colors"
+                >
+                  <span>{activeAssistant.name}</span>
+                  {hasLiveAi && activeProviderObj && (
+                    <span className="hidden sm:inline text-xs font-normal text-slate-500">
+                      · {selectedModel || activeProviderObj.availableModels[0] || ''}
+                    </span>
+                  )}
+                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                </button>
+
+                {modelMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-10" onClick={() => setModelMenuOpen(false)} />
+                    <div className="absolute left-0 top-full z-20 mt-1.5 w-72 rounded-2xl border border-white/90 bg-white/95 p-2 shadow-xl shadow-slate-900/10 backdrop-blur-xl">
+                      <p className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Assistant
+                      </p>
+                      <div className="max-h-52 overflow-y-auto space-y-0.5">
+                        {assistants.map((a) => (
+                          <button
+                            key={a.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveAssistantId(a.id);
+                              setModelMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs ${
+                              a.id === activeAssistantId
+                                ? 'bg-sky-50 font-semibold text-sky-800'
+                                : 'text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <span>{a.name}</span>
+                            <span className="text-[10px] text-slate-400">{a.badge}</span>
+                          </button>
+                        ))}
+                      </div>
+
+                      {hasLiveAi && (
+                        <>
+                          <div className="my-1.5 border-t border-slate-100" />
+                          <p className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                            Model
+                          </p>
+                          <div className="space-y-0.5">
+                            {liveProviders.flatMap((p) =>
+                              p.availableModels.map((m) => {
+                                const isSel =
+                                  (selectedProvider ?? activeProviderObj?.id) === p.id &&
+                                  (selectedModel ?? activeProviderObj?.availableModels[0] ?? '') === m;
+                                return (
+                                  <button
+                                    key={`${p.id}:${m}`}
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedProvider(p.id);
+                                      setSelectedModel(m);
+                                      setModelMenuOpen(false);
+                                    }}
+                                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs ${
+                                      isSel
+                                        ? 'bg-slate-900 font-medium text-white'
+                                        : 'text-slate-700 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    <span className="truncate font-mono">{m}</span>
+                                    <span className={`text-[10px] ${isSel ? 'text-slate-300' : 'text-slate-400'}`}>
+                                      {p.label.split(' ')[0]}
+                                    </span>
+                                  </button>
+                                );
+                              }),
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPage('chat');
+                    setToolsExpanded(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Chat
+                </button>
+                <span className="text-sm font-semibold text-slate-800 capitalize">{page}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setApiKeyModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold shadow-sm transition-colors ${
+                hasLiveAi
+                  ? 'border border-emerald-200 bg-white/85 text-emerald-700 hover:bg-emerald-50'
+                  : 'bg-slate-900 text-white hover:bg-slate-800'
+              }`}
             >
-              <span className="font-semibold">No-Auth Cloudflare Preview:</span> Sign-in is temporarily disabled. Edge
-              storage resets on cold starts — do not enter real secrets, and adult-only financial/legal actions stay
-              blocked.
-            </div>
-          )}
-          {page === 'command' && (
-            <CommandPage
-              killSwitchActive={killActive}
-              pendingApprovals={pendingApprovals}
-              recentTasks={tasks}
-              onRefresh={() => void loadWorkspace()}
-              onNavigate={(p) => setPage(p as PageId)}
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>{hasLiveAi ? activeProviderObj?.label.split(' ')[0] ?? 'AI Key' : 'Add AI Key'}</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Active Page Body */}
+        {page === 'chat' ? (
+          <main className="min-h-0 flex-1">
+            <ChatPage
+              messages={messages}
+              loadingMessages={loadingMessages}
+              sending={sending}
+              error={chatError}
+              hasLiveAi={hasLiveAi}
+              activeAssistantId={activeAssistantId}
+              assistants={assistants}
+              killSwitchActive={killSwitchActive}
+              onSelectAssistant={(id) => setActiveAssistantId(id)}
+              onSend={sendMessage}
+              onOpenApiKeyModal={() => setApiKeyModalOpen(true)}
+              onClearError={() => setChatError(null)}
             />
-          )}
-          {page === 'overview' && <OverviewPage data={overview} onNavigate={(p) => setPage(p as PageId)} />}
-          {page === 'agents' && <AgentsPage />}
-          {page === 'activity' && <ActivityPage tasks={tasks} />}
-          {page === 'scheduler' && <SchedulerPage canManage={canManage || authBypassed} />}
-          {page === 'caravan' && <CaravanPage />}
-          {page === 'memory' && <MemoryPage canDelete={canManage || authBypassed} />}
-          {page === 'integrations' && <IntegrationsPage canManage={canManage || authBypassed} />}
-          {page === 'control' && <ControlPage onRefreshGlobal={() => void loadWorkspace()} />}
-          {page === 'settings' && <SettingsPage onReduceMotionChange={setReduceMotion} />}
-        </main>
+          </main>
+        ) : (
+          <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+            <div className="mx-auto max-w-6xl">
+              {page === 'command' && (
+                <CommandPage
+                  killSwitchActive={killSwitchActive}
+                  pendingApprovals={pendingApprovals}
+                  recentTasks={tasks}
+                  onRefresh={() => void loadWorkspace()}
+                  onNavigate={(p) => setPage(p as PageId)}
+                />
+              )}
+              {page === 'overview' && <OverviewPage data={overview} onNavigate={(p) => setPage(p as PageId)} />}
+              {page === 'agents' && <AgentsPage />}
+              {page === 'activity' && <ActivityPage tasks={tasks} />}
+              {page === 'scheduler' && <SchedulerPage canManage={canManage || authBypassed} />}
+              {page === 'caravan' && <CaravanPage />}
+              {page === 'memory' && <MemoryPage canDelete={canManage || authBypassed} />}
+              {page === 'integrations' && <IntegrationsPage canManage={canManage || authBypassed} />}
+              {page === 'control' && <ControlPage onRefreshGlobal={() => void loadWorkspace()} />}
+              {page === 'settings' && <SettingsPage onReduceMotionChange={setReduceMotion} />}
+            </div>
+          </main>
+        )}
       </div>
+
+      {/* Simple 1-Click AI Key Modal */}
+      <ApiKeyModal
+        open={apiKeyModalOpen}
+        onClose={() => setApiKeyModalOpen(false)}
+        providers={providers}
+        providerKeyMeta={providerKeyMeta}
+        masterKeyIsEphemeral={masterKeyIsEphemeral}
+        onUpdated={(nextProviders, nextMeta, newlySavedProvider) => {
+          setProviders(nextProviders);
+          setProviderKeyMeta(nextMeta);
+          if (newlySavedProvider) {
+            setSelectedProvider(newlySavedProvider);
+            const p = nextProviders.find((x) => x.id === newlySavedProvider);
+            if (p) setSelectedModel(p.availableModels[0] ?? '');
+          }
+        }}
+      />
     </div>
   );
 };

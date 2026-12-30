@@ -581,6 +581,36 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    id: '0007_chat_conversations',
+    sql: `
+      CREATE TABLE IF NOT EXISTS chat_conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        assistant_id TEXT NOT NULL DEFAULT 'vanta',
+        provider_id TEXT,
+        model TEXT,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_conv_updated ON chat_conversations(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+        content TEXT NOT NULL,
+        assistant_id TEXT,
+        provider_id TEXT,
+        model TEXT,
+        latency_ms INTEGER,
+        needs_api_key INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_msg_conv ON chat_messages(conversation_id, created_at ASC);
+    `,
+  },
 ];
 
 export const SQLITE_MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

@@ -227,13 +227,56 @@ export function createVantaApp(
     );
   });
 
+  const openPreviewActive = Boolean(config.openPreview) && config.vantaEnv !== 'production';
+  let previewUserEnsured = false;
+  const ensureOpenPreviewUser = async (): Promise<import('../shared/types.js').PublicUser> => {
+    const existing = await db.queryOne<{ id: string; email: string; display_name: string; role: import('../shared/types.js').UserRole; is_adult_authorizer: unknown; created_at: unknown }>('SELECT * FROM users WHERE id = ?', ['open-preview-owner']);
+    if (!existing && !previewUserEnsured) {
+      const ts = nowIso();
+      try {
+        await db.execute(
+          `INSERT INTO users (id, email, password_hash, display_name, role, is_adult_authorizer, created_at)
+           VALUES ('open-preview-owner', 'preview@vanta.local', 'disabled-open-preview', 'VANTA User', 'owner', ?, ?)`,
+          [db.toBool(false), ts],
+        );
+        await db.execute(
+          `INSERT INTO user_settings (user_id, preferred_provider, preferred_model, updated_at)
+           VALUES ('open-preview-owner', 'gemini', 'gemini-2.5-flash', ?)`,
+          [ts],
+        );
+      } catch {
+        // Ignore concurrent duplicate insert
+      }
+      previewUserEnsured = true;
+    }
+    return {
+      id: 'open-preview-owner',
+      email: 'preview@vanta.local',
+      displayName: 'VANTA User',
+      role: 'owner',
+      isAdultAuthorizer: false,
+      createdAt: existing ? db.toIso(existing.created_at) ?? nowIso() : nowIso(),
+      lastLoginAt: null,
+    };
+  };
+
   // Auth status (public)
   app.get('/api/v1/auth/status', async (c) => {
     const token = extractToken(c);
     const user = await auth.getUserBySessionToken(token);
+    if (!user && openPreviewActive) {
+      const previewUser = await ensureOpenPreviewUser();
+      return c.json({
+        needsInitialSetup: false,
+        authenticated: true,
+        authBypassed: true,
+        user: previewUser,
+      });
+    }
     return c.json({
       needsInitialSetup: (await auth.userCount()) === 0,
       authenticated: Boolean(user),
+      authBypassed: false,
       user,
     });
   });
@@ -284,9 +327,24 @@ export function createVantaApp(
     return c.json({ ok: true });
   });
 
-  // Protected API routes
+  // Protected API routes (in non-production open-preview mode, binds benign non-adult preview owner)
   const api = new Hono<AppEnv>();
-  api.use('*', requireAuth(auth));
+  if (openPreviewActive) {
+    api.use('*', async (c, next) => {
+      const token = extractToken(c);
+      const user = await auth.getUserBySessionToken(token);
+      if (user && token) {
+        c.set('user', user);
+        c.set('sessionToken', token);
+      } else {
+        c.set('user', await ensureOpenPreviewUser());
+        c.set('sessionToken', 'open-preview');
+      }
+      await next();
+    });
+  } else {
+    api.use('*', requireAuth(auth));
+  }
 
   api.get('/overview', async (c) => {
     const killSwitch = await policy.getKillSwitchState();
@@ -844,6 +902,358 @@ export function createVantaApp(
     const diag = await vault.getDiagnostics(c.req.param('id'));
     if (!diag) return c.json({ error: 'Integration not found.' }, 404);
     return c.json(diag);
+  });
+
+  const CHAT_ASSISTANTS: Array<{ id: string; name: string; badge: string; systemPrompt: string }> = [
+    {
+      id: 'vanta',
+      name: 'VANTA',
+      badge: 'General AI',
+      systemPrompt:
+        'You are VANTA, a calm, clear, deeply helpful AI assistant (similar to ChatGPT) built inside the CARAVAN workspace. Answer any question naturally and directly — writing, coding, brainstorming, research, planning, learning, or CARAVAN strategy. Use clean Markdown (headings, short lists, fenced code blocks when helpful). Never fabricate analytics or claim CARAVAN is publicly launched or generating revenue unless verified facts are provided.',
+    },
+    {
+      id: 'growth',
+      name: 'Growth',
+      badge: 'Growth Intelligence',
+      systemPrompt:
+        'You are VANTA Growth Intelligence Agent. Help with market research, customer acquisition, growth experiments, funnel diagnosis, KPIs, and CARAVAN growth planning. Stay practical, crisp, and honest about unavailable metrics.',
+    },
+    {
+      id: 'sales',
+      name: 'Sales & Partners',
+      badge: 'Outreach',
+      systemPrompt:
+        'You are VANTA Sales & Partnerships Agent. Draft sharp partner outreach, identify institutional partner types, build follow-up sequences, and respect opt-outs and truthful claims.',
+    },
+    {
+      id: 'marketing',
+      name: 'Marketing',
+      badge: 'Content & Copy',
+      systemPrompt:
+        'You are VANTA Marketing & Content Agent. Write crisp social posts, educational guides, landing-page copy, content calendars, and campaign briefs tailored to CARAVAN and general audiences.',
+    },
+    {
+      id: 'research',
+      name: 'Research',
+      badge: 'Funding & Intel',
+      systemPrompt:
+        'You are VANTA Research Agent. Synthesise research clearly, distinguish verified facts from assumptions, highlight deadlines/eligibility for grants, scholarships, loans, fellowships, and competitions.',
+    },
+    {
+      id: 'engineering',
+      name: 'Engineering',
+      badge: 'Code & Systems',
+      systemPrompt:
+        'You are VANTA Engineering Agent. Help write, debug, review, and architect clean code with concise explanations and runnable examples in fenced Markdown code blocks.',
+    },
+    {
+      id: 'finance',
+      name: 'Finance',
+      badge: 'Budget & Costs',
+      systemPrompt:
+        'You are VANTA Finance & Operations Agent. Help plan budgets (such as CARAVAN’s ₦100,000 marketing proposal), forecast costs, and compare unit economics. Never claim to execute payments or transfers.',
+    },
+    {
+      id: 'customer_ops',
+      name: 'Support',
+      badge: 'Customer Ops',
+      systemPrompt:
+        'You are VANTA Customer Operations Agent. Draft clear, warm, accurate support replies, FAQs, onboarding messages, and issue summaries.',
+    },
+    {
+      id: 'governance',
+      name: 'Security',
+      badge: 'Governance',
+      systemPrompt:
+        'You are VANTA Governance & Security Agent. Review security posture, privacy, permissions, prompt-injection risks, and compliance clearly and pragmatically.',
+    },
+  ];
+  const CHAT_ASSISTANT_MAP = new Map(CHAT_ASSISTANTS.map((a) => [a.id, a]));
+
+  api.get('/chat/meta', async (c) => {
+    const [providerKeyMeta, killSwitch] = await Promise.all([
+      vault.listAiProviderKeyMeta(),
+      policy.getKillSwitchState(),
+    ]);
+    return c.json({
+      providers: aiRouter.listProviderStatuses(),
+      providerKeyMeta,
+      assistants: CHAT_ASSISTANTS.map(({ id, name, badge }) => ({ id, name, badge })),
+      killSwitchActive: killSwitch.active,
+      masterKeyIsEphemeral: config.masterKeyIsEphemeral,
+      postgresConfigured: config.postgresConfigured,
+    });
+  });
+
+  api.get('/chat/conversations', async (c) => {
+    const rows = await db.query<{
+      id: string;
+      title: string;
+      assistant_id: string;
+      provider_id: string | null;
+      model: string | null;
+      created_at: unknown;
+      updated_at: unknown;
+    }>(
+      'SELECT id, title, assistant_id, provider_id, model, created_at, updated_at FROM chat_conversations ORDER BY updated_at DESC LIMIT 100',
+    );
+    return c.json({
+      conversations: rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        assistantId: r.assistant_id,
+        providerId: r.provider_id,
+        model: r.model,
+        createdAt: db.toIso(r.created_at),
+        updatedAt: db.toIso(r.updated_at),
+      })),
+    });
+  });
+
+  api.post('/chat/conversations', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      assistantId?: string;
+      providerId?: string | null;
+      model?: string | null;
+    };
+    const id = uid();
+    const ts = nowIso();
+    const assistantId = CHAT_ASSISTANT_MAP.has(body.assistantId ?? '') ? (body.assistantId as string) : 'vanta';
+    const title = (body.title ?? '').trim().slice(0, 80) || 'New chat';
+    await db.execute(
+      `INSERT INTO chat_conversations (id, title, assistant_id, provider_id, model, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, title, assistantId, body.providerId ?? null, body.model ?? null, c.get('user').id, ts, ts],
+    );
+    return c.json(
+      {
+        conversation: {
+          id,
+          title,
+          assistantId,
+          providerId: body.providerId ?? null,
+          model: body.model ?? null,
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        messages: [],
+      },
+      201,
+    );
+  });
+
+  api.get('/chat/conversations/:id', async (c) => {
+    const id = c.req.param('id');
+    const conv = await db.queryOne<{
+      id: string;
+      title: string;
+      assistant_id: string;
+      provider_id: string | null;
+      model: string | null;
+      created_at: unknown;
+      updated_at: unknown;
+    }>('SELECT id, title, assistant_id, provider_id, model, created_at, updated_at FROM chat_conversations WHERE id = ?', [id]);
+    if (!conv) return c.json({ error: 'Conversation not found.' }, 404);
+    const msgs = await db.query<{
+      id: string;
+      conversation_id: string;
+      role: 'user' | 'assistant';
+      content: string;
+      assistant_id: string | null;
+      provider_id: string | null;
+      model: string | null;
+      latency_ms: unknown;
+      needs_api_key: unknown;
+      created_at: unknown;
+    }>(
+      'SELECT id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, created_at FROM chat_messages WHERE conversation_id = ? ORDER BY created_at ASC',
+      [id],
+    );
+    return c.json({
+      conversation: {
+        id: conv.id,
+        title: conv.title,
+        assistantId: conv.assistant_id,
+        providerId: conv.provider_id,
+        model: conv.model,
+        createdAt: db.toIso(conv.created_at),
+        updatedAt: db.toIso(conv.updated_at),
+      },
+      messages: msgs.map((m) => ({
+        id: m.id,
+        conversationId: m.conversation_id,
+        role: m.role,
+        content: m.content,
+        assistantId: m.assistant_id,
+        providerId: m.provider_id,
+        model: m.model,
+        latencyMs: m.latency_ms === null || m.latency_ms === undefined ? null : db.toNum(m.latency_ms),
+        needsApiKey: db.fromBool(m.needs_api_key),
+        createdAt: db.toIso(m.created_at),
+      })),
+    });
+  });
+
+  api.patch('/chat/conversations/:id', async (c) => {
+    const id = c.req.param('id');
+    const existing = await db.queryOne<{ id: string }>('SELECT id FROM chat_conversations WHERE id = ?', [id]);
+    if (!existing) return c.json({ error: 'Conversation not found.' }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      assistantId?: string;
+      providerId?: string | null;
+      model?: string | null;
+    };
+    const updates: string[] = [];
+    const params: unknown[] = [];
+    if (typeof body.title === 'string' && body.title.trim()) {
+      updates.push('title = ?');
+      params.push(body.title.trim().slice(0, 80));
+    }
+    if (body.assistantId && CHAT_ASSISTANT_MAP.has(body.assistantId)) {
+      updates.push('assistant_id = ?');
+      params.push(body.assistantId);
+    }
+    if (body.providerId !== undefined) {
+      updates.push('provider_id = ?');
+      params.push(body.providerId);
+    }
+    if (body.model !== undefined) {
+      updates.push('model = ?');
+      params.push(body.model);
+    }
+    updates.push('updated_at = ?');
+    params.push(nowIso(), id);
+    await db.execute(`UPDATE chat_conversations SET ${updates.join(', ')} WHERE id = ?`, params);
+    return c.json({ ok: true });
+  });
+
+  api.delete('/chat/conversations/:id', async (c) => {
+    const id = c.req.param('id');
+    await db.execute('DELETE FROM chat_conversations WHERE id = ?', [id]);
+    return c.json({ ok: true });
+  });
+
+  api.post('/chat/conversations/:id/messages', async (c) => {
+    const convId = c.req.param('id');
+    const conv = await db.queryOne<{ id: string; title: string; assistant_id: string; provider_id: string | null; model: string | null }>(
+      'SELECT id, title, assistant_id, provider_id, model FROM chat_conversations WHERE id = ?',
+      [convId],
+    );
+    if (!conv) return c.json({ error: 'Conversation not found.' }, 404);
+    if ((await policy.getKillSwitchState()).active) {
+      return c.json({ error: 'AI chat is paused while the emergency stop is active.' }, 409);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      content?: string;
+      assistantId?: string;
+      providerId?: AIProviderId;
+      model?: string;
+    };
+    const content = (body.content ?? '').trim();
+    if (!content) return c.json({ error: 'Message cannot be empty.' }, 400);
+    if (content.length > 16_000) return c.json({ error: 'Message is too long (max 16,000 characters).' }, 400);
+
+    const assistantId = CHAT_ASSISTANT_MAP.has(body.assistantId ?? '')
+      ? (body.assistantId as string)
+      : CHAT_ASSISTANT_MAP.has(conv.assistant_id)
+        ? conv.assistant_id
+        : 'vanta';
+    const assistant = CHAT_ASSISTANT_MAP.get(assistantId) ?? {
+      id: 'vanta',
+      name: 'VANTA',
+      badge: 'General AI',
+      systemPrompt: 'You are VANTA, a calm, clear, deeply helpful AI assistant.',
+    };
+
+    const userMsgId = uid();
+    const userTs = nowIso();
+    await db.execute(
+      `INSERT INTO chat_messages (id, conversation_id, role, content, assistant_id, needs_api_key, created_at)
+       VALUES (?, ?, 'user', ?, ?, ?, ?)`,
+      [userMsgId, convId, content, assistantId, db.toBool(false), userTs],
+    );
+
+    const historyRows = await db.query<{ role: 'user' | 'assistant'; content: string }>(
+      'SELECT role, content FROM chat_messages WHERE conversation_id = ? ORDER BY created_at ASC',
+      [convId],
+    );
+    const history = historyRows.slice(-24);
+
+    // Auto-title conversation on first user message
+    const isDefaultTitle = conv.title === 'New chat';
+    const nextTitle = isDefaultTitle ? content.replace(/\s+/g, ' ').slice(0, 52) + (content.length > 52 ? '…' : '') : conv.title;
+
+    let replyObj: {
+      reply: string;
+      provider: AIProviderId;
+      model: string;
+      latencyMs: number;
+      needsApiKey: boolean;
+    };
+    try {
+      replyObj = await aiRouter.chat({
+        systemPrompt: assistant.systemPrompt,
+        messages: history,
+        preferredProvider: body.providerId ?? (conv.provider_id as AIProviderId | null) ?? undefined,
+        preferredModel: body.model ?? conv.model ?? undefined,
+      });
+    } catch (err) {
+      return c.json({ error: (err as Error).message || 'Could not reach AI provider.' }, 502);
+    }
+
+    const assistantMsgId = uid();
+    const assistantTs = nowIso();
+    await db.execute(
+      `INSERT INTO chat_messages (id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, created_at)
+       VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        assistantMsgId,
+        convId,
+        replyObj.reply,
+        assistantId,
+        replyObj.provider,
+        replyObj.model,
+        replyObj.latencyMs,
+        db.toBool(replyObj.needsApiKey),
+        assistantTs,
+      ],
+    );
+    await db.execute(
+      'UPDATE chat_conversations SET title = ?, assistant_id = ?, updated_at = ? WHERE id = ?',
+      [nextTitle, assistantId, assistantTs, convId],
+    );
+
+    return c.json({
+      conversationTitle: nextTitle,
+      userMessage: {
+        id: userMsgId,
+        conversationId: convId,
+        role: 'user',
+        content,
+        assistantId,
+        providerId: null,
+        model: null,
+        latencyMs: null,
+        needsApiKey: false,
+        createdAt: userTs,
+      },
+      assistantMessage: {
+        id: assistantMsgId,
+        conversationId: convId,
+        role: 'assistant',
+        content: replyObj.reply,
+        assistantId,
+        providerId: replyObj.provider,
+        model: replyObj.model,
+        latencyMs: replyObj.latencyMs,
+        needsApiKey: replyObj.needsApiKey,
+        createdAt: assistantTs,
+      },
+      needsApiKey: replyObj.needsApiKey,
+    });
   });
 
   // v0.4 AI Provider live-verification workflow & verification history

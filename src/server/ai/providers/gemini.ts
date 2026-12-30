@@ -249,4 +249,87 @@ export class GeminiProvider implements AIProviderAdapter {
       clearTimeout(timer);
     }
   }
+
+  public async generateChat(request: {
+    systemPrompt: string;
+    messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    model?: string;
+    temperature?: number;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<AIResponse> {
+    if (!this.apiKey) {
+      throw new ProviderRequestError('Google Gemini is not configured (missing GEMINI_API_KEY).', null, 'config');
+    }
+    const start = Date.now();
+    const model = request.model || this.defaultModel;
+    if (!GEMINI_MODEL_PATTERN.test(model)) {
+      throw new ProviderRequestError(`Invalid Gemini model name '${model}'.`, null, 'config');
+    }
+    const timeoutMs = request.timeoutMs ?? 25_000;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const contents = request.messages.slice(-24).map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content.slice(0, 16_000) }],
+      }));
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: request.systemPrompt }] },
+          contents,
+          generationConfig: {
+            temperature: request.temperature ?? 0.5,
+            maxOutputTokens: Math.min(4096, request.maxTokens ?? 2048),
+          },
+        }),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const category = res.status === 401 || res.status === 403 ? 'auth' : res.status === 429 ? 'rate_limit' : 'outage';
+        throw new ProviderRequestError(
+          res.status === 401 || res.status === 403
+            ? 'Your Gemini API key was rejected. Please double-check the key.'
+            : res.status === 429
+              ? 'Gemini rate limit reached. Please wait a moment and try again.'
+              : `Gemini API returned HTTP ${res.status}.`,
+          res.status,
+          category,
+        );
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+      };
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? '';
+      if (!rawText) {
+        throw new ProviderRequestError('Gemini returned an empty reply.', res.status, 'invalid_response');
+      }
+      const inputTokens = Math.max(0, Number(data.usageMetadata?.promptTokenCount ?? 0));
+      const outputTokens = Math.max(0, Number(data.usageMetadata?.candidatesTokenCount ?? 0));
+      const rates = GEMINI_PRICING_PER_1M_USD[model];
+      const estimatedCostUsd = rates ? (inputTokens * rates.input + outputTokens * rates.output) / 1_000_000 : 0;
+      return {
+        provider: this.id,
+        model,
+        rawText: rawText.slice(0, 65_536),
+        inputTokens,
+        outputTokens,
+        estimatedCostUsd,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err) {
+      if (err instanceof ProviderRequestError) throw err;
+      if ((err as Error).name === 'AbortError') {
+        throw new ProviderRequestError(`Gemini timed out after ${timeoutMs}ms.`, null, 'timeout');
+      }
+      throw new ProviderRequestError('Gemini network request failed.', null, 'outage');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }

@@ -681,6 +681,136 @@ export class AIRouter {
     throw new Error(`All AI providers failed: ${errors.join(' | ')}`);
   }
 
+  public async chat(params: {
+    systemPrompt: string;
+    messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    preferredProvider?: AIProviderId;
+    preferredModel?: string;
+    temperature?: number;
+    maxTokens?: number;
+  }): Promise<{
+    reply: string;
+    provider: AIProviderId;
+    model: string;
+    latencyMs: number;
+    needsApiKey: boolean;
+  }> {
+    const order: Array<'gemini' | 'openai' | 'anthropic'> = ['gemini', 'openai', 'anthropic'];
+    const preferred =
+      params.preferredProvider && params.preferredProvider !== 'local_rule_planner'
+        ? params.preferredProvider
+        : null;
+    const candidates: Array<'gemini' | 'openai' | 'anthropic'> = preferred
+      ? [preferred, ...order.filter((id) => id !== preferred)]
+      : order;
+
+    const configuredCandidates = candidates.filter((id) => this.providers.get(id)?.isConfigured());
+    if (configuredCandidates.length === 0) {
+      return {
+        reply:
+          "I'm ready to chat! I don't have an AI key connected yet.\n\n" +
+          'Click **Add AI Key** at the top and paste a **Google Gemini** (recommended — free tier available), **OpenAI**, or **Anthropic** key. Once you save it, every message will be answered live right here.',
+        provider: 'local_rule_planner',
+        model: 'setup-ready',
+        latencyMs: 0,
+        needsApiKey: true,
+      };
+    }
+
+    const errors: string[] = [];
+    for (const providerId of configuredCandidates) {
+      const adapter = this.providers.get(providerId);
+      if (!adapter) continue;
+      const model =
+        providerId === preferred && params.preferredModel && adapter.availableModels.includes(params.preferredModel)
+          ? params.preferredModel
+          : adapter.defaultModel;
+
+      try {
+        let res: { rawText: string; provider: AIProviderId; model: string; inputTokens: number; outputTokens: number; estimatedCostUsd: number; latencyMs: number };
+        if (adapter instanceof GeminiProvider) {
+          res = await adapter.generateChat({
+            systemPrompt: params.systemPrompt,
+            messages: params.messages,
+            model,
+            temperature: params.temperature,
+            maxTokens: params.maxTokens,
+          });
+        } else if (adapter instanceof OpenAIProvider) {
+          res = await adapter.generateChat({
+            systemPrompt: params.systemPrompt,
+            messages: params.messages,
+            model,
+            temperature: params.temperature,
+            maxTokens: params.maxTokens,
+          });
+        } else if (adapter instanceof AnthropicProvider) {
+          res = await adapter.generateChat({
+            systemPrompt: params.systemPrompt,
+            messages: params.messages,
+            model,
+            temperature: params.temperature,
+            maxTokens: params.maxTokens,
+          });
+        } else {
+          continue;
+        }
+
+        const ts = nowIso();
+        this.healthState.set(providerId, {
+          status: 'healthy',
+          connected: true,
+          verified: true,
+          lastVerifiedAt: ts,
+          lastHealthCheckAt: ts,
+          lastFailureCategory: null,
+          lastError: null,
+        });
+        await this.recordUsage({
+          provider: res.provider,
+          model: res.model,
+          inputTokens: res.inputTokens,
+          outputTokens: res.outputTokens,
+          estimatedCostUsd: res.estimatedCostUsd,
+          latencyMs: res.latencyMs,
+          success: true,
+          errorMessage: null,
+        });
+        return {
+          reply: res.rawText,
+          provider: res.provider,
+          model: res.model,
+          latencyMs: res.latencyMs,
+          needsApiKey: false,
+        };
+      } catch (err) {
+        const message = redactSecrets((err as Error).message || 'AI provider error');
+        errors.push(`${adapter.label}: ${message}`);
+        this.healthState.set(providerId, {
+          status: 'unavailable',
+          connected: false,
+          verified: false,
+          lastVerifiedAt: this.healthState.get(providerId)?.lastVerifiedAt ?? null,
+          lastHealthCheckAt: nowIso(),
+          lastFailureCategory: err instanceof ProviderRequestError ? err.category : 'provider_error',
+          lastError: message,
+        });
+        await this.recordUsage({
+          provider: providerId,
+          model,
+          inputTokens: 0,
+          outputTokens: 0,
+          estimatedCostUsd: 0,
+          latencyMs: 0,
+          success: false,
+          errorMessage: message,
+        });
+      }
+    }
+
+    throw new Error(errors.join(' | ') || 'All configured AI providers failed.');
+  }
+
   private async recordUsage(entry: {
     provider: string;
     model: string;

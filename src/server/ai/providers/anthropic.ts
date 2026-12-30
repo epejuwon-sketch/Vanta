@@ -79,4 +79,73 @@ export class AnthropicProvider implements AIProviderAdapter {
       clearTimeout(timer);
     }
   }
+
+  public async generateChat(request: {
+    systemPrompt: string;
+    messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    model?: string;
+    temperature?: number;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<AIResponse> {
+    if (!this.apiKey) {
+      throw new Error('Anthropic is not configured (missing ANTHROPIC_API_KEY).');
+    }
+    const start = Date.now();
+    const model = request.model || this.defaultModel;
+    const timeoutMs = request.timeoutMs ?? 25_000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': this.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: Math.min(4096, request.maxTokens ?? 2048),
+          temperature: request.temperature ?? 0.5,
+          system: request.systemPrompt,
+          messages: request.messages.slice(-24).map((m) => ({
+            role: m.role,
+            content: m.content.slice(0, 16_000),
+          })),
+        }),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(
+          res.status === 401 || res.status === 403
+            ? 'Your Anthropic API key was rejected. Please double-check the key.'
+            : res.status === 429
+              ? 'Anthropic rate limit reached. Please wait a moment and try again.'
+              : `Anthropic API returned HTTP ${res.status}.`,
+        );
+      }
+      const data = (await res.json()) as {
+        content?: Array<{ type?: string; text?: string }>;
+        usage?: { input_tokens?: number; output_tokens?: number };
+      };
+      const rawText = data.content?.find((c) => c.type === 'text')?.text?.trim() ?? '';
+      if (!rawText) throw new Error('Anthropic returned an empty reply.');
+      const inputTokens = data.usage?.input_tokens ?? 0;
+      const outputTokens = data.usage?.output_tokens ?? 0;
+      const estimatedCostUsd = (inputTokens * 0.003 + outputTokens * 0.015) / 1000;
+      return {
+        provider: this.id,
+        model,
+        rawText: rawText.slice(0, 65_536),
+        inputTokens,
+        outputTokens,
+        estimatedCostUsd,
+        latencyMs: Date.now() - start,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }

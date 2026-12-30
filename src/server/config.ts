@@ -63,6 +63,8 @@ export interface AppConfig {
   postgresConfigured: boolean;
   supabaseConfigured: boolean;
   trustProxy: boolean;
+  /** Non-production only: opens the app straight into chat without a login wall. */
+  openPreview?: boolean;
   ciConfig?: {
     githubRepo: string | null;
     githubToken: string | null;
@@ -239,6 +241,7 @@ export function loadConfig(): AppConfig {
     postgresConfigured: Boolean(databaseUrl),
     supabaseConfigured: Boolean(process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()),
     trustProxy: process.env.TRUST_PROXY === 'true',
+    openPreview: process.env.VANTA_OPEN_PREVIEW === 'true' && vantaEnv !== 'production',
     ciConfig: {
       githubRepo: process.env.GITHUB_REPO?.trim() || null,
       githubToken: process.env.GITHUB_CI_READ_TOKEN?.trim() || null,
