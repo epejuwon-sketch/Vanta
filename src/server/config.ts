@@ -69,6 +69,11 @@ export interface AppConfig {
     githubRepo: string | null;
     githubToken: string | null;
   };
+  /** Optional durable Firestore Enterprise store for encrypted vault credentials & settings. */
+  firestore?: {
+    projectId: string;
+    databaseId: string;
+  } | null;
 }
 
 function parseIntInRange(raw: string | undefined, fallback: number, min: number, max: number, name: string): number {
@@ -246,6 +251,13 @@ export function loadConfig(): AppConfig {
       githubRepo: process.env.GITHUB_REPO?.trim() || null,
       githubToken: process.env.GITHUB_CI_READ_TOKEN?.trim() || null,
     },
+    firestore:
+      process.env.VANTA_FIRESTORE_PROJECT?.trim() && process.env.VANTA_FIRESTORE_DATABASE?.trim()
+        ? {
+            projectId: process.env.VANTA_FIRESTORE_PROJECT.trim(),
+            databaseId: process.env.VANTA_FIRESTORE_DATABASE.trim(),
+          }
+        : null,
   };
 
   if (isStaging || isProd) {

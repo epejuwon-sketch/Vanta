@@ -123,6 +123,16 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
     githubConfigured: boolean;
     metaConfigured: boolean;
     missingEnv: { google: string[]; github: string[]; meta: string[] };
+    persistence?: {
+      enabled: boolean;
+      backend: 'firestore' | 'none';
+      projectId: string | null;
+      databaseId: string | null;
+      lastHydratedAt: string | null;
+      lastHydratedCount: number;
+      lastSyncAt: string | null;
+      lastError: string | null;
+    };
   } | null>(null);
 
   const load = async () => {
@@ -354,9 +364,18 @@ export const IntegrationsPage: React.FC<{ canManage: boolean }> = ({ canManage }
         <section className="glass-panel rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+              <h2 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
                 <Zap className="h-4 w-4 text-sky-600 dark:text-sky-400" />
                 Quick Connect (fastest way to link)
+                {quickStatus?.persistence?.enabled ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                    <Lock className="h-2.5 w-2.5" /> Saved permanently ({quickStatus.persistence.databaseId})
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                    Local storage only
+                  </span>
+                )}
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 No single link exists for every unrelated company — each platform requires its own approval for security.

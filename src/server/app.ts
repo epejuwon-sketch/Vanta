@@ -37,6 +37,7 @@ import { IntegrationHealthProbeRunner } from './integrations/healthProbe.js';
 import { CaravanReadOnlyConnector } from './integrations/caravanConnector.js';
 import { CaravanIntelligenceService, type CaravanIntelCategory } from './integrations/caravanIntelligence.js';
 import { collectDatabaseDiagnostics } from './db/diagnostics.js';
+import { FirestoreCredentialStore, type CredentialPersistence } from './db/firestorePersistence.js';
 import { AgentRunner } from './agents/runner.js';
 import { AutonomyEngine, KillSwitchError, PolicyBlockError } from './engine/autonomyEngine.js';
 import { loadSchedulerConfig, type SchedulerRuntimeConfig } from './engine/schedulerConfig.js';
@@ -104,6 +105,8 @@ export interface VantaContext {
   workerRuntime: WorkerRuntime;
   memory: MemoryService;
   finance: FinanceService;
+  firestoreStore?: CredentialPersistence | null;
+  ensureOpenPreviewUser?: () => Promise<import('../shared/types.js').PublicUser>;
 }
 
 export function createVantaApp(
@@ -113,12 +116,26 @@ export function createVantaApp(
     customProviders?: AIProviderAdapter[];
     startWorker?: boolean;
     schedulerConfig?: SchedulerRuntimeConfig;
+    firestoreStore?: CredentialPersistence | null;
   },
 ): { app: Hono<AppEnv>; ctx: VantaContext } {
   const auth = new AuthService(db, config.sessionTtlHours);
   const policy = new PolicyEngine(db);
   const aiRouter = new AIRouter(db, config, options?.customProviders);
   const vault = new IntegrationsVault(db, config.keyring);
+  const firestoreStore: CredentialPersistence | null =
+    options?.firestoreStore !== undefined
+      ? options.firestoreStore
+      : config.firestore
+        ? new FirestoreCredentialStore(db, {
+            projectId: config.firestore.projectId,
+            databaseId: config.firestore.databaseId,
+          })
+        : null;
+  if (firestoreStore?.isEnabled()) {
+    vault.setPersistence(firestoreStore);
+    aiRouter.setVerificationObserver((entry) => firestoreStore.saveProviderVerification(entry));
+  }
   const oauth = new OAuthLifecycleService(db, vault, config.oauthClients);
   const healthProbes = new IntegrationHealthProbeRunner(db, vault);
   const caravanConnector = new CaravanReadOnlyConnector({
@@ -188,6 +205,7 @@ export function createVantaApp(
     workerRuntime,
     memory,
     finance,
+    firestoreStore,
   };
   const app = new Hono<AppEnv>();
 
@@ -270,6 +288,7 @@ export function createVantaApp(
       lastLoginAt: null,
     };
   };
+  ctx.ensureOpenPreviewUser = ensureOpenPreviewUser;
 
   // Auth status (public)
   app.get('/api/v1/auth/status', async (c) => {
@@ -838,7 +857,19 @@ export function createVantaApp(
 
   // Quick Connect: 1-click Google bundle (Gmail + Calendar + Ads) & smart auto-detect token paste
   api.get('/integrations/quick-connect/status', (c) => {
-    return c.json(oauth.getQuickConnectStatus());
+    return c.json({
+      ...oauth.getQuickConnectStatus(),
+      persistence: firestoreStore?.getStatus() ?? {
+        enabled: false,
+        backend: 'none' as const,
+        projectId: null,
+        databaseId: null,
+        lastHydratedAt: null,
+        lastHydratedCount: 0,
+        lastSyncAt: null,
+        lastError: null,
+      },
+    });
   });
 
   api.post('/integrations/oauth/google-bundle/begin', requireRole(['owner', 'adult_authorizer']), async (c) => {
@@ -2262,6 +2293,7 @@ export function createVantaApp(
     try {
       const body = UpdateSettingsSchema.parse(await c.req.json());
       const settings = await auth.updateSettings(c.get('user').id, body);
+      await firestoreStore?.saveUserSettings(c.get('user').id);
       return c.json({ settings });
     } catch (err) {
       return handleApiError(c, err);

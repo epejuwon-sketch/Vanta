@@ -6,6 +6,7 @@ import { Keyring } from '../crypto/keyring.js';
 import { recordAuditEvent } from '../audit.js';
 import type { CapabilityStatus, IntegrationRecord } from '../../shared/types.js';
 
+import type { CredentialPersistence } from '../db/firestorePersistence.js';
 import { getProviderRegistryEntry, checkProviderEnvPresence } from './providerRegistry.js';
 
 export interface RotationReport {
@@ -47,12 +48,17 @@ interface IntegrationRow {
 
 export class IntegrationsVault {
   private readonly keyring: Keyring;
+  private persistence: Pick<CredentialPersistence, 'saveIntegrationRow'> | null = null;
 
   constructor(
     private readonly db: DatabaseAdapter,
     keyOrKeyring: Buffer | Keyring,
   ) {
     this.keyring = Buffer.isBuffer(keyOrKeyring) ? Keyring.fromSingleKey(keyOrKeyring, 'k1') : keyOrKeyring;
+  }
+
+  public setPersistence(persistence: Pick<CredentialPersistence, 'saveIntegrationRow'> | null): void {
+    this.persistence = persistence;
   }
 
   public getKeyringSummary(): { activeKeyId: string; keyIds: string[] } {
@@ -185,6 +191,7 @@ export class IntegrationsVault {
         ],
       );
     }
+    await this.persistence?.saveIntegrationRow(rowId);
     await recordAuditEvent(this.db, {
       actorId,
       actorType: 'user',
@@ -221,6 +228,7 @@ export class IntegrationsVault {
        WHERE id = ?`,
       [nowIso(), rowId],
     );
+    await this.persistence?.saveIntegrationRow(rowId);
     await recordAuditEvent(this.db, {
       actorId,
       actorType: 'user',
@@ -303,6 +311,7 @@ export class IntegrationsVault {
       ],
     );
 
+    await this.persistence?.saveIntegrationRow(id);
     await recordAuditEvent(this.db, {
       actorId,
       actorType: 'user',
@@ -338,6 +347,7 @@ export class IntegrationsVault {
       [id === 'browser_automation' ? 'planned' : 'awaiting_configuration', ts, id],
     );
 
+    await this.persistence?.saveIntegrationRow(id);
     await recordAuditEvent(this.db, {
       actorId,
       actorType: 'user',
@@ -357,6 +367,7 @@ export class IntegrationsVault {
       `UPDATE integrations SET disabled = ?, updated_at = ? WHERE id = ?`,
       [this.db.toBool(disabled), nowIso(), id],
     );
+    await this.persistence?.saveIntegrationRow(id);
     await recordAuditEvent(this.db, {
       actorId,
       actorType: 'user',
@@ -414,6 +425,7 @@ export class IntegrationsVault {
        WHERE id = ?`,
       [reason, nowIso(), id],
     );
+    await this.persistence?.saveIntegrationRow(id);
   }
 
   public async decryptForAuthorizedAgent(
@@ -550,6 +562,7 @@ export class IntegrationsVault {
 
           if (res.changes === 1) {
             report.rotated += 1;
+            await this.persistence?.saveIntegrationRow(row.id);
           } else {
             report.failed += 1;
             report.errors.push({ integrationId: row.id, error: 'Concurrent credential modification detected; skipped.' });

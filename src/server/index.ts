@@ -12,7 +12,10 @@ async function main() {
 
   const { app, ctx } = createVantaApp(config, db, { startWorker: false });
 
-  // Hydrate encrypted AI keys & verification state BEFORE launching worker ticks!
+  // Restore durable encrypted credentials, provider verifications, and settings BEFORE hydrating AI keys!
+  if (ctx.firestoreStore?.isEnabled()) {
+    await ctx.firestoreStore.hydrateAll({ ensureOpenPreviewUser: ctx.ensureOpenPreviewUser });
+  }
   await ctx.aiRouter.hydrateVaultKeys(ctx.vault);
   await ctx.aiRouter.hydrateVerificationState();
   const recovery = await ctx.engine.recoverExpiredLeases();

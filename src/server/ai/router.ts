@@ -63,6 +63,26 @@ export class AIRouter {
 
   private readonly appConfig: AppConfig;
   private readonly usingCustomProviders: boolean;
+  private verificationObserver:
+    | ((entry: {
+        id: string;
+        provider: string;
+        model: string;
+        verificationMode: string;
+        status: string;
+        httpStatus: number | null;
+        latencyMs: number;
+        failureCategory: string | null;
+        errorSummary: string | null;
+        estimatedCostUsd: number;
+        verifiedBy: string;
+        checkedAt: string;
+      }) => Promise<void>)
+    | null = null;
+
+  public setVerificationObserver(observer: typeof this.verificationObserver): void {
+    this.verificationObserver = observer;
+  }
 
   constructor(
     private readonly db: DatabaseAdapter,
@@ -520,13 +540,14 @@ export class AIRouter {
     checkedAt: string;
   }): Promise<void> {
     try {
+      const id = uid();
       await this.db.execute(
         `INSERT INTO provider_verifications (
            id, provider, model, verification_mode, status, http_status, latency_ms,
            failure_category, error_summary, estimated_cost_usd, verified_by, checked_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          uid(),
+          id,
           entry.provider,
           entry.model,
           entry.verificationMode,
@@ -540,6 +561,9 @@ export class AIRouter {
           entry.checkedAt,
         ],
       );
+      if (this.verificationObserver) {
+        await this.verificationObserver({ id, ...entry });
+      }
     } catch {
       // Ignore if test schema lacks v0.4 table
     }
