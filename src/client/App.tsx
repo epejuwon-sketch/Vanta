@@ -33,7 +33,9 @@ import {
   ChatPage,
   type ChatAssistantOption,
   type ChatAttachmentPayload,
+  type ChatHudStats,
   type ChatMessageItem,
+  type ChatToolStep,
 } from './pages/ChatPage';
 import { CommandPage } from './pages/CommandPage';
 import { OverviewPage, type OverviewPayload } from './pages/OverviewPage';
@@ -138,6 +140,7 @@ export const App: React.FC = () => {
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
+  const [hud, setHud] = useState<ChatHudStats | null>(null);
   const [postgresConfigured, setPostgresConfigured] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [toolsExpanded, setToolsExpanded] = useState(false);
@@ -174,6 +177,7 @@ export const App: React.FC = () => {
           killSwitchActive: boolean;
           masterKeyIsEphemeral: boolean;
           postgresConfigured?: boolean;
+          hud?: ChatHudStats;
         }>('/chat/meta'),
         apiRequest<{ conversations: ChatConversationSummary[] }>('/chat/conversations'),
         localBackup.length > 0
@@ -189,6 +193,7 @@ export const App: React.FC = () => {
       setKillSwitchActive(meta.killSwitchActive);
       setMasterKeyIsEphemeral(meta.masterKeyIsEphemeral);
       setPostgresConfigured(Boolean(meta.postgresConfigured));
+      if (meta.hud) setHud(meta.hud);
       setConversations(convRes.conversations);
       const loadedMemories = Array.isArray(memRes.memories)
         ? memRes.memories
@@ -300,7 +305,7 @@ export const App: React.FC = () => {
   const sendMessage = async (
     text: string,
     options?: { attachments?: ChatAttachmentPayload[]; webSearch?: boolean | 'auto' },
-  ): Promise<{ reply?: string; error?: string }> => {
+  ): Promise<{ reply?: string; error?: string; toolSteps?: ChatToolStep[] }> => {
     setSending(true);
     setChatError(null);
     const displayText =
@@ -359,6 +364,7 @@ export const App: React.FC = () => {
         assistantMessage: ChatMessageItem;
         needsApiKey: boolean;
         savedMemory?: { id: string; title: string; content: string; category: string } | null;
+        toolSteps?: ChatToolStep[];
       }>(`/chat/conversations/${convId}/messages`, {
         method: 'POST',
         body: JSON.stringify({
@@ -392,10 +398,10 @@ export const App: React.FC = () => {
           )
           .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')),
       );
-      if (res.savedMemory) {
+      if (res.savedMemory || (res.toolSteps && res.toolSteps.length > 0)) {
         void loadChatMeta();
       }
-      return { reply: res.assistantMessage.content };
+      return { reply: res.assistantMessage.content, toolSteps: res.toolSteps ?? [] };
     } catch (err) {
       const msg = (err as Error).message;
       setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
@@ -941,6 +947,7 @@ export const App: React.FC = () => {
               assistants={assistants}
               killSwitchActive={killSwitchActive}
               memoryCount={memories.length}
+              hud={hud}
               onSelectAssistant={(id) => setActiveAssistantId(id)}
               onSend={sendMessage}
               onGenerateImage={handleGenerateImage}

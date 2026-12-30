@@ -24,10 +24,31 @@ import {
   Square,
   Music,
   Film,
+  Zap,
+  ChevronDown,
+  ChevronRight,
+  ShieldCheck,
+  Activity,
 } from 'lucide-react';
 import { VantaOrb } from '../components/VantaOrb';
 import { MarkdownText } from '../components/MarkdownText';
 import { VoiceModeModal, stripMarkdownForSpeech } from '../components/VoiceModeModal';
+
+export interface ChatToolStep {
+  id: string;
+  name: string;
+  label: string;
+  status: 'completed' | 'blocked' | 'error';
+  summary: string;
+  latencyMs: number;
+}
+
+export interface ChatHudStats {
+  tasksCount: number;
+  pendingApprovalsCount: number;
+  activeSchedulesCount: number;
+  specialistAgentsCount: number;
+}
 
 export interface ChatAttachmentMeta {
   name: string;
@@ -89,6 +110,7 @@ export interface ChatMessageItem {
   attachments?: ChatAttachmentMeta[];
   sources?: ChatSourcesPayload | null;
   media?: ChatMediaItem[];
+  toolSteps?: ChatToolStep[];
 }
 
 export interface ChatAssistantOption {
@@ -107,11 +129,12 @@ interface ChatPageProps {
   assistants: ChatAssistantOption[];
   killSwitchActive: boolean;
   memoryCount?: number;
+  hud?: ChatHudStats | null;
   onSelectAssistant: (id: string) => void;
   onSend: (
     text: string,
     options?: { attachments?: ChatAttachmentPayload[]; webSearch?: boolean | 'auto' },
-  ) => Promise<{ reply?: string; error?: string }>;
+  ) => Promise<{ reply?: string; error?: string; toolSteps?: ChatToolStep[] }>;
   onGenerateImage?: (prompt: string) => Promise<void>;
   onOpenApiKeyModal: () => void;
   onOpenMemoryModal?: () => void;
@@ -124,13 +147,13 @@ const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const STARTERS = [
   {
     icon: Sparkles,
-    label: 'Write & brainstorm',
-    prompt: 'Help me brainstorm 5 clear launch ideas for CARAVAN this month.',
+    label: 'Morning briefing',
+    prompt: 'Give me my full JARVIS status briefing right now — system health, tasks, budget, and next best move.',
   },
   {
     icon: TrendingUp,
-    label: 'Plan growth',
-    prompt: 'Give me a simple 30-day plan to grow CARAVAN from pre-launch to our first 100 applicants.',
+    label: 'Dispatch agents',
+    prompt: 'Have the Growth Agent build a sharp 30-day plan to take CARAVAN from pre-launch to our first 100 applicants.',
   },
   {
     icon: BookOpen,
@@ -143,6 +166,63 @@ const STARTERS = [
     prompt: 'Generate a downloadable HTML landing page file for CARAVAN pre-launch waitlist.',
   },
 ];
+
+const ToolStepsBar: React.FC<{ steps: ChatToolStep[] }> = ({ steps }) => {
+  const [open, setOpen] = useState(false);
+  if (!steps.length) return null;
+  const totalMs = steps.reduce((sum, s) => sum + (s.latencyMs || 0), 0);
+  const hasBlocked = steps.some((s) => s.status === 'blocked');
+  const hasError = steps.some((s) => s.status === 'error');
+
+  return (
+    <div className="overflow-hidden rounded-2xl border border-sky-200/70 dark:border-sky-800/60 bg-sky-50/75 dark:bg-slate-900/75 backdrop-blur-md">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11px] font-medium text-sky-900 dark:text-sky-200 hover:bg-sky-100/60 dark:hover:bg-slate-800/80 transition-colors"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          {hasBlocked ? (
+            <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />
+          ) : (
+            <Zap className={`h-3.5 w-3.5 ${hasError ? 'text-rose-500' : 'text-sky-600 dark:text-sky-400'}`} />
+          )}
+          <span>
+            {steps.length} action{steps.length === 1 ? '' : 's'} executed
+          </span>
+          <span className="text-[10px] text-slate-500 dark:text-slate-400">
+            · {totalMs}ms
+          </span>
+        </span>
+        {open ? <ChevronDown className="h-3.5 w-3.5 opacity-70" /> : <ChevronRight className="h-3.5 w-3.5 opacity-70" />}
+      </button>
+      {open && (
+        <div className="border-t border-sky-200/60 dark:border-slate-800 px-3 py-2 space-y-1.5">
+          {steps.map((s) => (
+            <div key={s.id} className="flex items-start justify-between gap-2 text-[11px]">
+              <div className="min-w-0">
+                <p className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      s.status === 'completed'
+                        ? 'bg-emerald-500'
+                        : s.status === 'blocked'
+                          ? 'bg-amber-500'
+                          : 'bg-rose-500'
+                    }`}
+                  />
+                  {s.label}
+                </p>
+                <p className="ml-3 truncate text-[10.5px] text-slate-500 dark:text-slate-400">{s.summary}</p>
+              </div>
+              <span className="shrink-0 font-mono text-[10px] text-slate-400">{s.latencyMs}ms</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 function providerShortLabel(providerId: string | null, model: string | null): string {
   if (!providerId || providerId === 'local_rule_planner') return 'Setup required';
@@ -195,6 +275,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   assistants,
   killSwitchActive,
   memoryCount = 0,
+  hud,
   onSelectAssistant,
   onSend,
   onGenerateImage,
@@ -390,15 +471,35 @@ export const ChatPage: React.FC<ChatPageProps> = ({
             <VantaOrb state="operational" size="sm" label="Loading chat…" />
           </div>
         ) : isEmpty ? (
-          <div className="mx-auto flex min-h-full max-w-2xl flex-col items-center justify-center gap-5 py-3 text-center">
-            <VantaOrb state={orbState} listening={voiceModalOpen} showStatusPill={false} />
-            <div className="space-y-1.5">
+          <div className="mx-auto flex min-h-full max-w-2xl flex-col items-center justify-center gap-3.5 py-2 text-center">
+            {/* Minimal live system HUD telemetry pill */}
+            <div className="inline-flex items-center gap-2 rounded-full border border-white/80 dark:border-slate-700/80 bg-white/65 dark:bg-slate-900/70 px-3 py-1 text-[10.5px] font-medium text-slate-600 dark:text-slate-300 shadow-sm backdrop-blur-md">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  killSwitchActive ? 'bg-rose-500' : hasLiveAi ? 'bg-emerald-500 animate-pulse' : 'bg-sky-500'
+                }`}
+              />
+              <Activity className="h-3 w-3 text-sky-600 dark:text-sky-400" />
+              <span>
+                {killSwitchActive
+                  ? 'Emergency Stop Active'
+                  : `${hud?.specialistAgentsCount ?? 8} agents · ${memoryCount} memories${
+                      hud?.activeSchedulesCount ? ` · ${hud.activeSchedulesCount} scheduled` : ''
+                    }${hud?.pendingApprovalsCount ? ` · ${hud.pendingApprovalsCount} pending` : ''}`}
+              </span>
+            </div>
+
+            <div className="my-1 flex h-44 w-44 sm:h-48 sm:w-48 items-center justify-center scale-[0.72] sm:scale-[0.76]">
+              <VantaOrb state={orbState} listening={voiceModalOpen} showStatusPill={false} />
+            </div>
+
+            <div className="space-y-1">
               <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
                 What can I help with?
               </h1>
-              <p className="text-sm text-slate-500 dark:text-slate-400">
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
                 {activeAssistant.id === 'vanta'
-                  ? 'Chat, speak by voice, attach media, generate files & images, or search the web.'
+                  ? 'Autonomous tools, specialist agents, voice, media, files, and live research.'
                   : `Chatting with ${activeAssistant.name} · ${activeAssistant.badge}`}
               </p>
             </div>
@@ -407,14 +508,14 @@ export const ChatPage: React.FC<ChatPageProps> = ({
               <button
                 type="button"
                 onClick={onOpenApiKeyModal}
-                className="inline-flex items-center gap-2 rounded-full border border-sky-200 dark:border-sky-800 bg-white/85 dark:bg-slate-900/80 px-4 py-2 text-xs font-medium text-sky-800 dark:text-sky-300 shadow-sm backdrop-blur-md hover:bg-sky-50 dark:hover:bg-slate-800 transition-colors"
+                className="inline-flex items-center gap-2 rounded-full border border-sky-200 dark:border-sky-800 bg-white/85 dark:bg-slate-900/80 px-4 py-1.5 text-xs font-medium text-sky-800 dark:text-sky-300 shadow-sm backdrop-blur-md hover:bg-sky-50 dark:hover:bg-slate-800 transition-colors"
               >
                 <KeyRound className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
                 <span>Add your Gemini, OpenAI, or Anthropic key to go live</span>
               </button>
             )}
 
-            <div className="grid w-full grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 text-left">
+            <div className="grid w-full grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5 text-left">
               {STARTERS.map((s) => {
                 const Icon = s.icon;
                 return (
@@ -422,14 +523,14 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                     key={s.label}
                     type="button"
                     onClick={() => void submit(s.prompt)}
-                    className="group flex items-start gap-3 rounded-2xl border border-white/80 dark:border-slate-700/70 bg-white/70 dark:bg-slate-900/60 p-3 text-left shadow-sm backdrop-blur-md hover:bg-white dark:hover:bg-slate-800/90 hover:shadow transition-all"
+                    className="group flex items-start gap-2.5 rounded-2xl border border-white/80 dark:border-slate-700/70 bg-white/70 dark:bg-slate-900/60 p-2.5 text-left shadow-sm backdrop-blur-md hover:bg-white dark:hover:bg-slate-800/90 hover:shadow transition-all"
                   >
                     <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-50 dark:bg-sky-900/40 text-sky-600 dark:text-sky-400 group-hover:bg-sky-100 dark:group-hover:bg-sky-900/70">
                       <Icon className="h-3.5 w-3.5" />
                     </div>
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">{s.label}</p>
-                      <p className="mt-0.5 line-clamp-2 text-[11.5px] text-slate-500 dark:text-slate-400">{s.prompt}</p>
+                      <p className="mt-0.5 line-clamp-1 text-[11px] text-slate-500 dark:text-slate-400">{s.prompt}</p>
                     </div>
                   </button>
                 );
@@ -482,6 +583,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
               const photos = msg.sources?.images ?? [];
               const queries = msg.sources?.searchQueries ?? [];
               const mediaItems = msg.media ?? [];
+              const toolSteps = msg.toolSteps ?? [];
 
               return (
                 <div key={msg.id} className="flex items-start gap-2.5 sm:gap-3">
@@ -489,6 +591,9 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                     <img src="/vanta-logo.png" alt="VANTA" className="h-7 w-7 object-cover" />
                   </div>
                   <div className="min-w-0 max-w-[88%] sm:max-w-[82%] space-y-2">
+                    {/* Real JARVIS Tool Execution HUD Strip */}
+                    {toolSteps.length > 0 && <ToolStepsBar steps={toolSteps} />}
+
                     {/* Related Photos Strip (Wikimedia / Wikipedia verified) */}
                     {photos.length > 0 && (
                       <div className="space-y-1">

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Square, Volume2, VolumeX, X, Send } from 'lucide-react';
+import { Mic, MicOff, Square, Volume2, VolumeX, X, Send, Repeat, Zap } from 'lucide-react';
 import { VantaOrb } from './VantaOrb';
 
 interface SpeechRecInstance {
@@ -16,10 +16,18 @@ interface SpeechRecInstance {
   stop: () => void;
 }
 
+export interface VoiceToolStepSummary {
+  id: string;
+  label: string;
+  status: 'completed' | 'blocked' | 'error';
+}
+
 interface VoiceModeModalProps {
   open: boolean;
   onClose: () => void;
-  onSendVoiceMessage: (text: string) => Promise<{ reply?: string; error?: string }>;
+  onSendVoiceMessage: (
+    text: string,
+  ) => Promise<{ reply?: string; error?: string; toolSteps?: VoiceToolStepSummary[] }>;
 }
 
 export function stripMarkdownForSpeech(text: string): string {
@@ -33,12 +41,66 @@ export function stripMarkdownForSpeech(text: string): string {
     .slice(0, 900);
 }
 
+function playAuroraChime(kind: 'open' | 'sent' | 'reply'): void {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = kind === 'open' ? [523.25, 659.25] : kind === 'sent' ? [440, 587.33] : [659.25, 783.99];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.06);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.06);
+      gain.gain.exponentialRampToValueAtTime(0.045, now + idx * 0.06 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.06 + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.06);
+      osc.stop(now + idx * 0.06 + 0.26);
+    });
+    setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 500);
+  } catch {
+    // Audio chime unsupported or blocked by autoplay policy
+  }
+}
+
+function pickJarvisVoice(): SpeechSynthesisVoice | null {
+  try {
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices.length) return null;
+    const preferred = [
+      /google uk english male/i,
+      /\bdaniel\b/i,
+      /\barthur\b/i,
+      /\boliver\b/i,
+      /en-gb/i,
+      /en_gb/i,
+      /\ben-us\b/i,
+    ];
+    for (const pattern of preferred) {
+      const found = voices.find((v) => pattern.test(v.name) || pattern.test(v.lang));
+      if (found) return found;
+    }
+    return voices.find((v) => v.lang.startsWith('en')) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, onSendVoiceMessage }) => {
   const [phase, setPhase] = useState<'idle' | 'listening' | 'thinking' | 'speaking' | 'error'>('idle');
   const [transcript, setTranscript] = useState('');
   const [replyText, setReplyText] = useState('');
+  const [lastToolSteps, setLastToolSteps] = useState<VoiceToolStepSummary[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+  const [handsFree, setHandsFree] = useState(true);
   const [level, setLevel] = useState(0); // 0..1 live voice vibration amplitude
 
   const recognitionRef = useRef<SpeechRecInstance | null>(null);
@@ -46,11 +108,16 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
   const speakTimerRef = useRef<number | null>(null);
+  const restartTimerRef = useRef<number | null>(null);
   const transcriptRef = useRef('');
   const activeRef = useRef(false);
   const mutedRef = useRef(muted);
+  const handsFreeRef = useRef(handsFree);
+  const openRef = useRef(open);
   const onSendRef = useRef(onSendVoiceMessage);
   mutedRef.current = muted;
+  handsFreeRef.current = handsFree;
+  openRef.current = open;
   onSendRef.current = onSendVoiceMessage;
 
   const stopAudioMeter = useCallback(() => {
@@ -61,6 +128,10 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
     if (speakTimerRef.current !== null) {
       window.clearInterval(speakTimerRef.current);
       speakTimerRef.current = null;
+    }
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -87,52 +158,68 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
     stopAudioMeter();
   }, [stopAudioMeter]);
 
-  const speakReply = useCallback(
-    (rawReply: string) => {
-      const clean = stripMarkdownForSpeech(rawReply);
-      setReplyText(clean);
-      if (mutedRef.current || typeof window === 'undefined' || !('speechSynthesis' in window) || !clean) {
-        setPhase('idle');
-        return;
-      }
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(clean);
-      utter.rate = 1.02;
-      utter.pitch = 1.0;
-      setPhase('speaking');
-      try {
-        navigator.vibrate?.(18);
-      } catch {
-        // unsupported
-      }
+  const startListeningRef = useRef<() => Promise<void>>(async () => {});
 
-      // Gentle rhythmic vibration while VANTA speaks back
-      let tick = 0;
-      speakTimerRef.current = window.setInterval(() => {
-        tick += 0.38;
-        setLevel(0.28 + Math.abs(Math.sin(tick)) * 0.42);
-      }, 65);
+  const speakReply = useCallback((rawReply: string) => {
+    const clean = stripMarkdownForSpeech(rawReply);
+    setReplyText(clean);
+    const maybeResumeHandsFree = () => {
+      if (openRef.current && handsFreeRef.current) {
+        restartTimerRef.current = window.setTimeout(() => {
+          if (openRef.current && handsFreeRef.current) {
+            void startListeningRef.current();
+          }
+        }, 550);
+      } else {
+        setPhase('idle');
+      }
+    };
 
-      utter.onend = () => {
-        if (speakTimerRef.current !== null) {
-          window.clearInterval(speakTimerRef.current);
-          speakTimerRef.current = null;
-        }
-        setLevel(0);
-        setPhase('idle');
-      };
-      utter.onerror = () => {
-        if (speakTimerRef.current !== null) {
-          window.clearInterval(speakTimerRef.current);
-          speakTimerRef.current = null;
-        }
-        setLevel(0);
-        setPhase('idle');
-      };
-      window.speechSynthesis.speak(utter);
-    },
-    [],
-  );
+    if (mutedRef.current || typeof window === 'undefined' || !('speechSynthesis' in window) || !clean) {
+      setPhase('idle');
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(clean);
+    const jarvisVoice = pickJarvisVoice();
+    if (jarvisVoice) {
+      utter.voice = jarvisVoice;
+      utter.lang = jarvisVoice.lang;
+    }
+    utter.rate = 1.03;
+    utter.pitch = 0.96;
+    setPhase('speaking');
+    playAuroraChime('reply');
+    try {
+      navigator.vibrate?.(16);
+    } catch {
+      // unsupported
+    }
+
+    let tick = 0;
+    speakTimerRef.current = window.setInterval(() => {
+      tick += 0.4;
+      setLevel(0.28 + Math.abs(Math.sin(tick)) * 0.44);
+    }, 65);
+
+    utter.onend = () => {
+      if (speakTimerRef.current !== null) {
+        window.clearInterval(speakTimerRef.current);
+        speakTimerRef.current = null;
+      }
+      setLevel(0);
+      maybeResumeHandsFree();
+    };
+    utter.onerror = () => {
+      if (speakTimerRef.current !== null) {
+        window.clearInterval(speakTimerRef.current);
+        speakTimerRef.current = null;
+      }
+      setLevel(0);
+      setPhase('idle');
+    };
+    window.speechSynthesis.speak(utter);
+  }, []);
 
   const sendTranscript = useCallback(
     async (text: string) => {
@@ -149,9 +236,12 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
       }
       recognitionRef.current = null;
       setPhase('thinking');
+      setLastToolSteps([]);
       setErrorMsg(null);
+      playAuroraChime('sent');
       try {
         const res = await onSendRef.current(clean);
+        if (res.toolSteps?.length) setLastToolSteps(res.toolSteps);
         if (res.error) {
           setErrorMsg(res.error);
           setPhase('error');
@@ -180,13 +270,13 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
     stopAudioMeter();
     activeRef.current = true;
     setPhase('listening');
+    playAuroraChime('open');
     try {
       navigator.vibrate?.(20);
     } catch {
       // unsupported
     }
 
-    // 1. Live microphone amplitude meter for orb vibration
     try {
       if (navigator.mediaDevices?.getUserMedia) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -222,10 +312,9 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
         }
       }
     } catch {
-      // Mic permission denied or unavailable; still allow speech recognition fallback or error below
+      // Mic permission denied or unavailable; SpeechRecognition fallback handles error cleanly
     }
 
-    // 2. Speech recognition for live transcript
     const w = window as unknown as {
       SpeechRecognition?: new () => SpeechRecInstance;
       webkitSpeechRecognition?: new () => SpeechRecInstance;
@@ -280,6 +369,8 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
     }
   }, [sendTranscript, stopAudioMeter]);
 
+  startListeningRef.current = startListening;
+
   useEffect(() => {
     if (open) {
       void startListening();
@@ -287,6 +378,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
       stopAll();
       setTranscript('');
       setReplyText('');
+      setLastToolSteps([]);
       setErrorMsg(null);
       setPhase('idle');
     }
@@ -297,32 +389,32 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
 
   if (!open) return null;
 
-  const orbScale = 1 + level * 0.24;
-  const ringOpacity = Math.min(0.9, 0.25 + level * 0.75);
-  const ringScale = 1.04 + level * 0.42;
+  const orbScale = 1 + level * 0.26;
+  const ringOpacity = Math.min(0.92, 0.25 + level * 0.75);
+  const ringScale = 1.05 + level * 0.45;
 
   const statusText =
     phase === 'listening'
       ? level > 0.14
-        ? 'Hearing you…'
+        ? 'Receiving voice…'
         : 'Listening — speak now'
       : phase === 'thinking'
-        ? 'VANTA is thinking…'
+        ? 'Executing & thinking…'
         : phase === 'speaking'
-          ? 'VANTA is speaking…'
+          ? 'VANTA is responding…'
           : phase === 'error'
             ? 'Voice paused'
-            : 'Tap the mic to speak';
+            : 'Tap mic to speak';
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-slate-50/92 dark:bg-slate-950/94 p-6 backdrop-blur-2xl"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-slate-50/94 dark:bg-slate-950/96 p-6 backdrop-blur-2xl"
       role="dialog"
       aria-modal="true"
       aria-label="VANTA Voice Mode"
     >
-      {/* Top Bar */}
-      <div className="flex w-full max-w-2xl items-center justify-between">
+      {/* Top HUD Bar */}
+      <div className="flex w-full max-w-2xl items-center justify-between gap-2">
         <div className="inline-flex items-center gap-2 rounded-full border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-sm">
           <span
             className={`h-2 w-2 rounded-full ${
@@ -335,26 +427,41 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
                     : 'bg-slate-400'
             }`}
           />
-          Voice Mode
+          VANTA Live Voice
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            stopAll();
-            onClose();
-          }}
-          aria-label="Close voice mode"
-          className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 dark:border-slate-700 bg-white/85 dark:bg-slate-900 text-slate-700 dark:text-slate-200 shadow-sm hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setHandsFree((h) => !h)}
+            title="Hands-free continuous conversation"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-semibold transition-colors ${
+              handsFree
+                ? 'border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300'
+                : 'border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-900 text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Repeat className="h-3 w-3" />
+            Hands-free {handsFree ? 'On' : 'Off'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              stopAll();
+              onClose();
+            }}
+            aria-label="Close voice mode"
+            className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 dark:border-slate-700 bg-white/85 dark:bg-slate-900 text-slate-700 dark:text-slate-200 shadow-sm hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Vibrating Living Orb Center Stage */}
-      <div className="flex flex-col items-center justify-center gap-8 text-center">
+      <div className="flex flex-col items-center justify-center gap-7 text-center">
         <div className="relative flex items-center justify-center">
-          {/* Dynamic voice-reactive vibration rings */}
           <div
             className="pointer-events-none absolute h-64 w-64 sm:h-72 sm:w-72 rounded-full border-2 border-sky-400/60 dark:border-sky-300/60 transition-transform duration-75"
             style={{
@@ -382,9 +489,9 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
           </div>
         </div>
 
-        {/* Live Voice Bars */}
+        {/* Live Voice Equalizer Bars */}
         <div className="flex h-8 items-center justify-center gap-1.5" aria-hidden="true">
-          {[0.5, 0.85, 1.0, 0.85, 0.55, 0.9, 0.65].map((weight, idx) => {
+          {[0.45, 0.8, 1.0, 0.85, 0.55, 0.9, 0.65, 0.45].map((weight, idx) => {
             const active = phase === 'listening' || phase === 'speaking';
             const barH = active ? Math.max(6, Math.round(6 + level * 26 * weight)) : 6;
             return (
@@ -403,8 +510,21 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({ open, onClose, o
           })}
         </div>
 
-        <div className="max-w-lg space-y-2 px-4">
-          <p className="text-sm font-semibold text-slate-800 dark:text-white">{statusText}</p>
+        <div className="max-w-lg space-y-2.5 px-4">
+          <p className="text-sm font-semibold tracking-wide text-slate-800 dark:text-white">{statusText}</p>
+          {lastToolSteps.length > 0 && phase !== 'listening' && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {lastToolSteps.map((s) => (
+                <span
+                  key={s.id}
+                  className="inline-flex items-center gap-1 rounded-full border border-sky-200 dark:border-sky-800 bg-sky-50/90 dark:bg-sky-950/60 px-2.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
+                >
+                  <Zap className="h-2.5 w-2.5" />
+                  {s.label}
+                </span>
+              ))}
+            </div>
+          )}
           {transcript && (
             <p className="text-base text-slate-900 dark:text-sky-100 leading-relaxed">“{transcript}”</p>
           )}

@@ -619,6 +619,12 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE chat_messages ADD COLUMN media_json TEXT;
     `,
   },
+  {
+    id: '0009_chat_jarvis_tools',
+    sql: `
+      ALTER TABLE chat_messages ADD COLUMN tool_steps_json TEXT;
+    `,
+  },
 ];
 
 export const SQLITE_MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

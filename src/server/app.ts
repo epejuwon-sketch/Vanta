@@ -25,6 +25,12 @@ import {
   type RelatedImageItem,
   type WebSourceItem,
 } from './ai/webLookup.js';
+import {
+  JARVIS_SYSTEM_PROMPT,
+  isMorningBriefingIntent,
+  runJarvisAgentLoop,
+  type JarvisToolStep,
+} from './ai/jarvisTools.js';
 import { IntegrationsVault } from './integrations/vault.js';
 import { OAuthLifecycleService } from './integrations/oauthService.js';
 import { IntegrationHealthProbeRunner } from './integrations/healthProbe.js';
@@ -977,10 +983,13 @@ export function createVantaApp(
   const CHAT_ASSISTANT_MAP = new Map(CHAT_ASSISTANTS.map((a) => [a.id, a]));
 
   api.get('/chat/meta', async (c) => {
-    const [providerKeyMeta, killSwitch, memRow] = await Promise.all([
+    const [providerKeyMeta, killSwitch, memRow, taskRow, apprRow, schedRow] = await Promise.all([
       vault.listAiProviderKeyMeta(),
       policy.getKillSwitchState(),
       db.queryOne<{ cnt: unknown }>('SELECT COUNT(*) AS cnt FROM memory_records'),
+      db.queryOne<{ cnt: unknown }>('SELECT COUNT(*) AS cnt FROM tasks'),
+      db.queryOne<{ cnt: unknown }>("SELECT COUNT(*) AS cnt FROM approvals WHERE status = 'pending'"),
+      db.queryOne<{ cnt: unknown }>("SELECT COUNT(*) AS cnt FROM scheduled_jobs WHERE status = 'active'").catch(() => ({ cnt: 0 })),
     ]);
     return c.json({
       providers: aiRouter.listProviderStatuses(),
@@ -990,6 +999,12 @@ export function createVantaApp(
       masterKeyIsEphemeral: config.masterKeyIsEphemeral,
       postgresConfigured: config.postgresConfigured,
       memoryCount: db.toNum(memRow?.cnt),
+      hud: {
+        tasksCount: db.toNum(taskRow?.cnt),
+        pendingApprovalsCount: db.toNum(apprRow?.cnt),
+        activeSchedulesCount: db.toNum(schedRow?.cnt),
+        specialistAgentsCount: 8,
+      },
     });
   });
 
@@ -1226,9 +1241,10 @@ export function createVantaApp(
       attachments_json?: string | null;
       sources_json?: string | null;
       media_json?: string | null;
+      tool_steps_json?: string | null;
       created_at: unknown;
     }>(
-      'SELECT id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, attachments_json, sources_json, media_json, created_at FROM chat_messages WHERE conversation_id = ? ORDER BY created_at ASC',
+      'SELECT id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms, needs_api_key, attachments_json, sources_json, media_json, tool_steps_json, created_at FROM chat_messages WHERE conversation_id = ? ORDER BY created_at ASC',
       [id],
     );
     return c.json({
@@ -1254,6 +1270,7 @@ export function createVantaApp(
         attachments: parseSafeJson(m.attachments_json, []),
         sources: parseSafeJson(m.sources_json, null),
         media: parseSafeJson(m.media_json, []),
+        toolSteps: parseSafeJson<JarvisToolStep[]>(m.tool_steps_json, []),
         createdAt: db.toIso(m.created_at),
       })),
     });
@@ -1571,6 +1588,7 @@ export function createVantaApp(
       sources: WebSourceItem[];
       searchQueries: string[];
     };
+    let toolSteps: JarvisToolStep[] = [];
     let webLookupResult: {
       sources: WebSourceItem[];
       images: RelatedImageItem[];
@@ -1589,17 +1607,42 @@ export function createVantaApp(
         sources: [],
         searchQueries: [],
       };
+      toolSteps.push({
+        id: uid(),
+        name: 'generate_image',
+        label: 'Generated image',
+        status: 'completed',
+        summary: `Created with ${generatedMedia[0]?.model ?? 'gemini-nano-banana-3'}`,
+        latencyMs: 0,
+      });
     } else {
       const lookupPromise = doWebSearch
         ? searchWebSourcesAndPhotos(imagePrompt ?? content, 4500)
         : Promise.resolve({ sources: [], images: [], searchQueries: [] });
-      const chatPromise = aiRouter.chat({
-        systemPrompt: assistant.systemPrompt + FILE_GENERATION_INSTRUCTION + memoryBlock,
-        messages: history,
+      const baseSystemPrompt =
+        assistantId === 'vanta'
+          ? JARVIS_SYSTEM_PROMPT
+          : `${assistant.systemPrompt}\n\n${JARVIS_SYSTEM_PROMPT}`;
+      const preloadBriefing = isMorningBriefingIntent(content);
+      const chatPromise = runJarvisAgentLoop({
+        ctx: {
+          db,
+          policy,
+          memory,
+          finance,
+          agentRunner,
+          scheduler,
+          aiRouter,
+          actorId: c.get('user').id,
+          preferredProvider: body.providerId ?? (conv.provider_id as AIProviderId | null) ?? undefined,
+          preferredModel: body.model ?? conv.model ?? undefined,
+        },
+        systemPrompt: baseSystemPrompt + FILE_GENERATION_INSTRUCTION + memoryBlock,
+        history,
         attachments,
         enableWebSearch: doWebSearch,
-        preferredProvider: body.providerId ?? (conv.provider_id as AIProviderId | null) ?? undefined,
-        preferredModel: body.model ?? conv.model ?? undefined,
+        preloadBriefing,
+        maxSteps: 4,
       });
 
       const [lookupSettled, chatSettled] = await Promise.allSettled([lookupPromise, chatPromise]);
@@ -1609,7 +1652,29 @@ export function createVantaApp(
       if (chatSettled.status === 'rejected') {
         return c.json({ error: (chatSettled.reason as Error).message || 'Could not reach AI provider.' }, 502);
       }
-      replyObj = chatSettled.value;
+      const jarvisRes = chatSettled.value;
+      replyObj = {
+        reply: jarvisRes.reply,
+        provider: jarvisRes.provider,
+        model: jarvisRes.model,
+        latencyMs: jarvisRes.latencyMs,
+        needsApiKey: jarvisRes.needsApiKey,
+        sources: jarvisRes.sources,
+        searchQueries: jarvisRes.searchQueries,
+      };
+      toolSteps = jarvisRes.toolSteps;
+      if (jarvisRes.images.length > 0) {
+        webLookupResult = {
+          ...webLookupResult,
+          images: [...jarvisRes.images, ...webLookupResult.images].slice(0, 6),
+        };
+      }
+      if (jarvisRes.generatedMedia.length > 0) {
+        generatedMedia.push(...jarvisRes.generatedMedia);
+      }
+      if (jarvisRes.savedMemory && !savedMemory) {
+        savedMemory = jarvisRes.savedMemory;
+      }
     }
 
     if (imageGenNotice && !replyObj.needsApiKey) {
@@ -1629,7 +1694,7 @@ export function createVantaApp(
       };
     }
 
-    // Merge real grounded web sources (Gemini Search grounding + Wikipedia) and real Wikimedia photos
+    // Merge real grounded web sources (Gemini Search grounding + tool searches + Wikipedia) and real Wikimedia photos
     const mergedWebsites: WebSourceItem[] = [];
     const seenUrls = new Set<string>();
     for (const s of [...replyObj.sources, ...webLookupResult.sources]) {
@@ -1653,8 +1718,8 @@ export function createVantaApp(
     await db.execute(
       `INSERT INTO chat_messages (
          id, conversation_id, role, content, assistant_id, provider_id, model, latency_ms,
-         needs_api_key, sources_json, media_json, created_at
-       ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         needs_api_key, sources_json, media_json, tool_steps_json, created_at
+       ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         assistantMsgId,
         convId,
@@ -1666,6 +1731,7 @@ export function createVantaApp(
         db.toBool(replyObj.needsApiKey),
         sourcesPayload ? JSON.stringify(sourcesPayload) : null,
         generatedMedia.length > 0 ? JSON.stringify(generatedMedia) : null,
+        toolSteps.length > 0 ? JSON.stringify(toolSteps) : null,
         assistantTs,
       ],
     );
@@ -1689,6 +1755,7 @@ export function createVantaApp(
         attachments: storedAttachments,
         sources: null,
         media: [],
+        toolSteps: [],
         createdAt: userTs,
       },
       assistantMessage: {
@@ -1704,10 +1771,12 @@ export function createVantaApp(
         attachments: [],
         sources: sourcesPayload,
         media: generatedMedia,
+        toolSteps,
         createdAt: assistantTs,
       },
       needsApiKey: replyObj.needsApiKey,
       savedMemory,
+      toolSteps,
       usedMemoryCount: injectedMemories.length,
     });
   });
